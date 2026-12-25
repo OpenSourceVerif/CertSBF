@@ -283,11 +283,14 @@ definition eval_pqr32_aux1 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
 "eval_pqr32_aux1 pop dst sop rs  = (
   let dv :: i32 = scast (eval_reg dst rs) in (
   let sv :: i32 = eval_snd_op_i32 sop rs in (
+  let overflow = (dv = 0x80000000 \<and> sv = -1) in
   case pop of
   BPF_LMUL \<Rightarrow> OKS (rs#dst <-- (ucast (dv * sv))) |
   BPF_SDIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
+                        else if overflow then OKN
                         else OKS (rs#dst <-- (ucast (dv div sv))) |
   BPF_SREM \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
+                        else if overflow then OKN
                         else OKS (rs#dst <-- (ucast (dv mod sv))) |
   _ \<Rightarrow> OKN
 )))"
@@ -332,10 +335,13 @@ definition eval_pqr64_aux2 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
 "eval_pqr64_aux2 pop dst sop rs = (
   let dv :: i64 = scast (eval_reg dst rs) in (
   let sv :: i64 = eval_snd_op_i64 sop rs in (
+  let overflow = (dv = 0x8000000000000000 \<and> sv = -1) in
   case pop of
   BPF_SDIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
+                        else if overflow then OKN
                         else OKS (rs#dst <-- (ucast (dv div sv))) | 
   BPF_SREM \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
+                        else if overflow then OKN
                         else OKS (rs#dst <-- (ucast (dv mod sv))) |
   _ \<Rightarrow> OKN  
 )))"
@@ -419,6 +425,9 @@ definition eval_jmp :: "condition \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Ri
 
 subsection  \<open> CALL \<close>
 
+definition frame_stride :: "bool \<Rightarrow> u64" where
+"frame_stride gaps = (if gaps then stack_frame_size * 2 else stack_frame_size)"
+
 definition push_frame:: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> bool \<Rightarrow> stack_state option \<times> reg_map" where 
 "push_frame rs ss is_v1 pc enable_stack_frame_gaps = (
   let npc = pc +1 in
@@ -431,11 +440,8 @@ definition push_frame:: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<
     if update1 = max_call_depth then (None, rs)
     else (
       let update2 =
-        if is_v1 then (
-          if enable_stack_frame_gaps then
-            stack_pointer ss + stack_frame_size *2
-          else
-            stack_pointer ss + stack_frame_size)
+        if is_v1 then
+          stack_pointer ss + frame_stride enable_stack_frame_gaps
         else
           stack_pointer ss;  
         update3 = (call_frames ss)[unat(call_depth ss):= frame] in
@@ -484,8 +490,8 @@ definition pop_frame:: "stack_state \<Rightarrow> CallFrame" where
 
 subsection  \<open> EXIT \<close>
                                        
-definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> (u64 \<times> reg_map \<times> stack_state)" where
-"eval_exit rs ss is_v1 = (
+definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> bool \<Rightarrow> (u64 \<times> reg_map \<times> stack_state)" where
+"eval_exit rs ss is_v1 enable_stack_frame_gaps = (
   let x = call_depth ss-1 in
   let frame = pop_frame ss in
   let rs'= (((((
@@ -496,11 +502,10 @@ definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<
               #BR6  <-- ((caller_saved_registers frame)!(0))) in 
   let y =
     if is_v1 then
-      (stack_pointer ss - (2 * stack_frame_size))
+      stack_pointer ss - frame_stride enable_stack_frame_gaps
     else
       stack_pointer ss in 
-  let z = butlast (call_frames ss) in
-  let ss' = \<lparr>call_depth = x, stack_pointer= y, call_frames = z\<rparr> in
+  let ss' = \<lparr>call_depth = x, stack_pointer = y, call_frames = call_frames ss\<rparr> in
   let pc = target_pc frame in 
     (pc, rs', ss')
 )"
@@ -601,7 +606,7 @@ fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarro
       else
         BPF_Success (rs BR0)
     else (
-      let (pc', rs', ss') = eval_exit rs ss is_v1 in
+      let (pc', rs', ss') = eval_exit rs ss is_v1 enable_stack_frame_gaps in
         BPF_OK pc' rs' m ss' sv fm (cur_cu+1) remain_cu)) 
 )"
 
