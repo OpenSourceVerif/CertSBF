@@ -1150,9 +1150,6 @@ let rec fold f x1 s = match f, x1, s with f, x :: xs, s -> fold f xs (f x s)
 
 let rec rev xs = fold (fun a b -> a :: b) xs [];;
 
-let rec null = function [] -> true
-               | x :: xs -> false;;
-
 let rec plus_word _A a b = of_int _A (plus_inta (the_int _A a) (the_int _A b));;
 
 let rec push_bit_word _A
@@ -1910,9 +1907,6 @@ let rec of_nata _A
 let rec of_nat _A
   n = Word (take_bit_int (len_of _A.len0_len Type) (of_nata semiring_1_int n));;
 
-let rec butlast = function [] -> []
-                  | x :: xs -> (if null xs then [] else x :: butlast xs);;
-
 let rec the_nat _A w = nat (the_int _A w);;
 
 let rec map f x1 = match f, x1 with f, [] -> []
@@ -2084,6 +2078,29 @@ let rec call_frames
   (Stack_state_ext (call_depth, stack_pointer, call_frames, more)) =
     call_frames;;
 
+let rec frame_stride
+  gaps =
+    (if gaps
+      then times_worda
+             (len_bit0
+               (len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
+             (of_int
+               (len_bit0
+                 (len_bit0
+                   (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
+               (Pos (Bit0 (Bit0 (Bit0 (Bit0
+(Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 One))))))))))))))
+             (of_int
+               (len_bit0
+                 (len_bit0
+                   (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
+               (Pos (Bit0 One)))
+      else of_int
+             (len_bit0
+               (len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
+             (Pos (Bit0 (Bit0 (Bit0 (Bit0 (Bit0
+    (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 One))))))))))))));;
+
 let rec eval_reg dst rs = rs dst;;
 
 let rec list_update
@@ -2126,46 +2143,13 @@ let rec push_frame
         then (None, rs)
         else (let update2 =
                 (if is_v1
-                  then (if enable_stack_frame_gaps
-                         then plus_word
-                                (len_bit0
-                                  (len_bit0
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 len_num1))))))
-                                (stack_pointer ss)
-                                (times_worda
-                                  (len_bit0
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                                  (of_int
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                                    (Pos (Bit0
-   (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0
- (Bit0 (Bit0 (Bit0 (Bit0 One))))))))))))))
-                                  (of_int
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                                    (Pos (Bit0 One))))
-                         else plus_word
-                                (len_bit0
-                                  (len_bit0
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 len_num1))))))
-                                (stack_pointer ss)
-                                (of_int
-                                  (len_bit0
-                                    (len_bit0
-                                      (len_bit0
-(len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                                  (Pos (Bit0
- (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0
-     (Bit0 (Bit0 (Bit0 One)))))))))))))))
+                  then plus_word
+                         (len_bit0
+                           (len_bit0
+                             (len_bit0
+                               (len_bit0 (len_bit0 (len_bit0 len_num1))))))
+                         (stack_pointer ss)
+                         (frame_stride enable_stack_frame_gaps)
                   else stack_pointer ss)
                 in
               let update3 =
@@ -2464,6 +2448,12 @@ let rec rust_sdiv
                         (if less_eq_int Zero_int c then Some c
                           else Some (plus_inta c one_inta)))));;
 
+(* Keep the signed Rust operations below and check the operand width first. *)
+let signed_overflow len dv sv =
+  let high_bit = minus_nat (len_of len.len0_len Type) (Suc Zero_nat) in
+  equal_inta sv (Neg One) &&
+  equal_inta dv (uminus_inta (power power_int (Pos (Bit0 One)) high_bit));;
+
 let rec eval_pqr64_aux2
   pop dst sop rs =
     (let dv =
@@ -2479,10 +2469,13 @@ let rec eval_pqr64_aux2
              (len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1)))))))
          (eval_snd_op_i64 sop rs)
        in
+     let len = len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))) in
+     let overflow = signed_overflow len dv sv in
       (match pop with BPF_LMUL -> OKN | BPF_UDIV -> OKN | BPF_UREM -> OKN
         | BPF_SDIV ->
           (if equal_inta sv Zero_int
             then (match sop with SOImm _ -> NOK | SOReg _ -> OKN)
+            else if overflow then OKN
             else (match rust_sdiv dv sv with None -> NOK
                    | Some res ->
                      OKS (fun_upd equal_bpf_ireg rs dst
@@ -2495,6 +2488,7 @@ let rec eval_pqr64_aux2
         | BPF_SREM ->
           (if equal_inta sv Zero_int
             then (match sop with SOImm _ -> NOK | SOReg _ -> OKN)
+            else if overflow then OKN
             else (match rust_srem dv sv with None -> NOK
                    | Some res ->
                      OKS (fun_upd equal_bpf_ireg rs dst
@@ -2679,6 +2673,8 @@ let rec eval_pqr32_aux1
          (eval_reg dst rs)
        in
      let sv = eval_snd_op_i32 sop rs in
+     let len = len_signed (len_bit0 (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))) in
+     let overflow = signed_overflow len (the_signed_int len dv) (the_signed_int len sv) in
       (match pop
         with BPF_LMUL ->
           OKS (fun_upd equal_bpf_ireg rs dst
@@ -2704,6 +2700,7 @@ let rec eval_pqr32_aux1
                        (len_bit0
                          (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1)))))))
             then (match sop with SOImm _ -> NOK | SOReg _ -> OKN)
+            else if overflow then OKN
             else (match
                    rust_sdiv
                      (the_signed_int
@@ -2737,6 +2734,7 @@ let rec eval_pqr32_aux1
                        (len_bit0
                          (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1)))))))
             then (match sop with SOImm _ -> NOK | SOReg _ -> OKN)
+            else if overflow then OKN
             else (match
                    rust_srem
                      (the_signed_int
@@ -3541,7 +3539,7 @@ let rec pop_frame
                    (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1)))))))));;
 
 let rec eval_exit
-  rs ss is_v1 =
+  rs ss is_v1 enable_stack_frame_gaps =
     (let x =
        minus_word
          (len_bit0
@@ -3569,26 +3567,10 @@ let rec eval_exit
                 (len_bit0
                   (len_bit0
                     (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                (stack_pointer ss)
-                (times_worda
-                  (len_bit0
-                    (len_bit0
-                      (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                  (of_int
-                    (len_bit0
-                      (len_bit0
-                        (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                    (Pos (Bit0 One)))
-                  (of_int
-                    (len_bit0
-                      (len_bit0
-                        (len_bit0 (len_bit0 (len_bit0 (len_bit0 len_num1))))))
-                    (Pos (Bit0 (Bit0 (Bit0 (Bit0
-     (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 (Bit0 One)))))))))))))))
+                (stack_pointer ss) (frame_stride enable_stack_frame_gaps)
          else stack_pointer ss)
        in
-     let z = butlast (call_frames ss) in
-     let ssa = Stack_state_ext (x, y, z, ()) in
+     let ssa = Stack_state_ext (x, y, call_frames ss, ()) in
      let pc = target_pc frame in
       (pc, (rsa, ssa)));;
 
@@ -4349,7 +4331,8 @@ let rec step
                                (len_bit0 (len_bit0 (len_bit0 len_num1))))))
                          remain_cu cur_cu
                      then BPF_EFlag else BPF_Success (rs BR0))
-              else (let (pca, (rsa, ssa)) = eval_exit rs ss is_v1 in
+              else (let (pca, (rsa, ssa)) =
+                      eval_exit rs ss is_v1 enable_stack_frame_gaps in
                      BPF_OK (pca, rsa, m, ssa, sv, fm, cur_cu, remain_cu)))));;
 
 let rec init_func_map x = (fun _ -> None) x;;

@@ -8,6 +8,15 @@ imports
   verifier Interpreter
 begin
 
+lemma cast_lemma4:
+  "(ucast (i::i32) :: u32) = 0 \<Longrightarrow> i = 0"
+  "(scast (i::i32) :: u64) = 0 \<Longrightarrow> i = 0"
+  "(scast (i::i32) :: i64) = 0 \<Longrightarrow> i = 0"
+  apply (drule arg_cong[where f="ucast :: u32 \<Rightarrow> i32"], simp add: ucast_up_ucast_id is_up)
+  apply (drule arg_cong[where f="scast :: u64 \<Rightarrow> i32"], simp add: scast_up_scast_id is_up)
+  apply (drule arg_cong[where f="scast :: i64 \<Rightarrow> i32"], simp add: scast_up_scast_id is_up)
+  done
+
 declare if_split_asm [split]
 
 lemma verifier_step_safe: "verify_one ins l pc len sv fr reject_callx_r10 \<Longrightarrow>
@@ -149,7 +158,7 @@ lemma verifier_step_safe: "verify_one ins l pc len sv fr reject_callx_r10 \<Long
     done
 
   subgoal
-    apply (cases "eval_exit rs ss (case sv of V1 \<Rightarrow> True | V2 \<Rightarrow> False)"; simp)
+    apply (cases "eval_exit rs ss (case sv of V1 \<Rightarrow> True | V2 \<Rightarrow> False) enable_stack_frame_gaps"; simp)
     done
   done
 

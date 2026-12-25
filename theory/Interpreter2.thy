@@ -117,7 +117,7 @@ fun step2 :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarr
       else
         BPF_Success (rs BR1)
     else (
-      let (pc', rs', ss') = eval_exit rs ss is_v1 in
+      let (pc', rs', ss') = eval_exit rs ss is_v1 True in
         BPF_OK pc' rs' m ss' sv cur_cu remain_cu))
 )"
 
