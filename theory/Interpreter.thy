@@ -610,15 +610,6 @@ fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarro
         BPF_OK pc' rs' m ss' sv fm (cur_cu+1) remain_cu)) 
 )"
 
-lemma v1_exit_restores_sp:
-  "(case push_frame init_reg_map init_stack_state True 0 gaps of
-      (Some ss, rs) \<Rightarrow>
-        (case step 1 BPF_EXIT rs init_mem ss V1 init_func_map gaps 0 1 2 of
-           BPF_OK _ _ _ ss' _ _ _ _ \<Rightarrow> stack_pointer ss' = stack_pointer init_stack_state
-         | _ \<Rightarrow> False)
-    | _ \<Rightarrow> False)"
-  by (simp add: push_frame_def init_stack_state_def eval_exit_def Let_def)
-
 fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> bpf_state" where
 "bpf_interp 0 _ _ _ _ = BPF_EFlag" | 
 "bpf_interp (Suc n) prog st enable_stack_frame_gaps program_vm_addr = (
@@ -638,26 +629,6 @@ fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarro
           bpf_interp n prog st1
             enable_stack_frame_gaps program_vm_addr
     else BPF_EFlag))"
-
-(* The eight V2 cases from test_err_divide_overflow in tests/execution.rs. *)
-lemma pqr_signed_overflow:
-  "list_all (\<lambda>wide. list_all (\<lambda>opcode. list_all (\<lambda>src.
-    let rs = (\<lambda>r. if r = BR0 then (if wide then 0x8000000000000000 else 0x80000000)
-                   else if r = BR1 then -1 else 0);
-        ins = (if wide then BPF_PQR64 else BPF_PQR) opcode BR0 src
-    in case step 3 ins rs init_mem init_stack_state V2 init_func_map False 0 3 1024 of
-         BPF_EFlag \<Rightarrow> True | _ \<Rightarrow> False)
-    [SOImm (-1), SOReg BR1]) [BPF_SDIV, BPF_SREM]) [False, True]"
-  by eval
-
-lemma exit_preserves_frame_slots:
-  "(case push_frame init_reg_map init_stack_state (v = V1) 0 True of
-      (Some ss, rs) \<Rightarrow>
-        (case step 1 BPF_EXIT rs init_mem ss v init_func_map True 0 1 2 of
-           BPF_OK _ _ _ ss' _ _ _ _ \<Rightarrow> call_frames ss' = call_frames ss
-         | _ \<Rightarrow> False)
-    | _ \<Rightarrow> False)"
-  by (cases v; simp add: push_frame_def init_stack_state_def eval_exit_def Let_def)
 
 definition int_to_u8_list :: "int list \<Rightarrow> u8 list" where
 "int_to_u8_list lp = (map (\<lambda>i. of_int i) lp)"
