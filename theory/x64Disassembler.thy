@@ -1065,9 +1065,6 @@ fun x64_encodes :: "instruction list \<Rightarrow> x64_bin \<Rightarrow> x64_bin
   None    \<Rightarrow> None |
   Some l  \<Rightarrow> Some (l_bin@l))"
 *)
-value "x64_decode 0 [0x90]"
-value "x64_decodes_aux 0 [0x90,00001111]"
-value "x64_decodes 0 [0x90,00001111]"
 
 
 

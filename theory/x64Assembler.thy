@@ -1078,9 +1078,5 @@ primrec flat :: "'a list list => 'a list" where
 definition x64_encodes_suffix:: "instruction list \<Rightarrow> x64_bin option" where
 "x64_encodes_suffix xs = (let l = x64_encodes xs in (if l = None then None else Some (flat (Option.the l))))"
 
-value "x64_encodes_aux [Pmovq_rr src dst,Pmovq_rr src dst]"
-value "x64_encodes [Pmovq_rr src dst,Pmovq_rr src dst]"
-value "x64_encode (Pmovq_rr src dst)"
-value "x64_encodes_suffix [Pmovq_rr src dst,Pmovq_rr src dst]"
 
 end

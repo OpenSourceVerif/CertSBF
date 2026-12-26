@@ -109,38 +109,11 @@ definition bpf_to_x64_reg:: "bpf_ireg \<Rightarrow> ireg" where
 )"
 
 lemma bpf_to_x64_reg_corr2[simp]:" bpf_to_x64_reg r1 \<noteq> bpf_to_x64_reg r2  \<longrightarrow> r1 \<noteq> r2 "
-  apply(unfold bpf_to_x64_reg_def)
-  apply(rule impI)
-  apply(cases r1)
-    apply(cases r2, simp_all)
-           apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-         apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-       apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  done
+  by (rule impI, rule notI, erule notE, erule arg_cong)
 
 lemma bpf_to_x64_reg_corr[simp]:" r1 \<noteq> r2 \<longrightarrow> bpf_to_x64_reg r1 \<noteq> bpf_to_x64_reg r2 "
-  apply(unfold bpf_to_x64_reg_def)
-  apply(rule impI)
-  apply(cases r1)
-    apply(cases r2, simp_all)
-           apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-         apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-       apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  done
+  by (cases r1; cases r2;
+      simp only: bpf_to_x64_reg_def bpf_ireg.case ireg.distinct simp_thms)
 
 definition per_jit_sub_reg64 :: "bpf_ireg \<Rightarrow> bpf_ireg \<Rightarrow> x64_bin option" where
 "per_jit_sub_reg64 dst src = (
