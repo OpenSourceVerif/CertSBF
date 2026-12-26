@@ -1,24 +1,70 @@
 .open:
 
-.PHONY: open generator micro-test clean macro-test code clean
+.PHONY: open sbpf-init sbpf-update generator micro-test macro-test semantics-test code clean
+.PHONY: legacy-micro-test legacy-macro-test FORCE
+
+SEM = tests/semantics
+BUILD = $(SEM)/target
+REFERENCE = $(BUILD)/debug/certsbf-semantics
+num ?= 0
+seed ?= 0
+remote ?= upstream
 
 DEFAULT_FILE = $(CURDIR)/theory/Interpreter.thy
 
 open:
 	isabelle jedit -d . $(DEFAULT_FILE)
 
-generator:
-	@cd ./tests/rbpf/step_test_random && cargo run -- $(num)
+sbpf-init:
+	@test -e tests/sbpf/.git || git submodule update --init -- tests/sbpf
+	@git -C tests/sbpf remote get-url upstream >/dev/null 2>&1 || \
+		git -C tests/sbpf remote add upstream https://github.com/anza-xyz/sbpf.git
 
+sbpf-update: sbpf-init
+	@test -z "$$(git -C tests/sbpf status --porcelain)" || \
+		{ echo "Keep local sbpf changes before switching revisions"; exit 1; }
+	git -C tests/sbpf fetch $(remote) main
+	git -C tests/sbpf switch --detach FETCH_HEAD
 
-micro-test:
+$(REFERENCE): FORCE | sbpf-init
+	@git -C tests/sbpf describe --always --dirty
+	cargo build --manifest-path $(SEM)/Cargo.toml --target-dir $(BUILD)
+
+$(BUILD)/model.ocaml: ROOT $(SEM)/Validation.thy $(wildcard theory/rBPF*.thy) \
+	$(addprefix theory/,Interpreter.thy verifier.thy Assembler.thy Disassembler.thy ebpf.thy \
+	vm.thy vm_state.thy rustCommType.thy Mem.thy Val.thy)
+	isabelle build -e -d . CertSBF_Validation
+
+$(BUILD)/check: $(BUILD)/model.ocaml $(SEM)/check.ml
+	cp $< $(BUILD)/model.ml
+	cp $(SEM)/check.ml $(BUILD)/
+	cd $(BUILD) && ocamlfind ocamlopt -w -8 -package zarith,yojson -linkpkg -o check model.ml check.ml
+
+ifneq ($(filter command line,$(origin num) $(origin seed)),)
+$(BUILD)/micro.jsonl: FORCE
+endif
+
+generator $(BUILD)/micro.jsonl: $(REFERENCE)
+	$(REFERENCE) micro $(num) $(seed) > $(BUILD)/micro.tmp
+	mv $(BUILD)/micro.tmp $(BUILD)/micro.jsonl
+
+micro-test: $(BUILD)/micro.jsonl $(BUILD)/check
+	$(BUILD)/check < $<
+
+macro-test: $(REFERENCE) $(BUILD)/check
+	$(REFERENCE) macro > $(BUILD)/macro.jsonl
+	$(BUILD)/check < $(BUILD)/macro.jsonl
+
+semantics-test: micro-test macro-test
+
+legacy-micro-test:
 	@cd ./tests/exec_semantics && \
 	eval $$(opam env) && \
 	ocamlc -c step_test.ml && \
 	ocamlfind ocamlc -o step -package yojson -linkpkg step_test.cmo step.ml && \
 	./step
 
-macro-test:
+legacy-macro-test:
 	@cd ./tests/exec_semantics && \
 	ocamlc -c interp_test.ml && \
 	ocamlc -o test interp_test.cmo test.ml && \
@@ -51,9 +97,6 @@ code:
 	@echo "SBPF Executable Semantics"
 	cd tests/exec_semantics && cloc --force-lang="OCaml" interp_test.ml
 
-clean :
-	@echo $@
-	find . -name "step" -exec rm {} \;
-	find . -name "test" -exec rm {} \;
-	find . -name "*\.cmi" -exec rm {} \;
-	find . -name "*\.cmo" -exec rm {} \;
+clean:
+	rm -rf $(BUILD)
+	rm -f tests/exec_semantics/step tests/exec_semantics/test tests/exec_semantics/*.cmi tests/exec_semantics/*.cmo

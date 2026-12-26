@@ -8,6 +8,8 @@ plus `CPU: Intel(R) Core(TM) Ultra 7 155H   1.40 GHz` + `RAM 32G` + `Core: 16`
 
 _We record how we install all necessary packages on a fresh Ubuntu22.04 environment._ see `intall_log.md`
 # 1. SBPF ISA Semantics
+The Isabelle ISA model supports sBPF V0 through V4. The reference interpreter is pinned by the [tests/sbpf](tests/sbpf) submodule. Use `assemble_sbpf` and `disassemble_sbpf` with the same version as the interpreter. The original `assemble` and `disassemble` functions retain the encoding used in the paper.
+
 ## 1.1 Install Isabelle/HOL and AFP
 - [Isabelle/HOL 2024](https://isabelle.in.tum.de/) (please set your PATH with e.g. `/YOUR-PATH/Isabelle2024`)
 
@@ -78,14 +80,26 @@ opam switch list
 which ocaml
 
 # install necessary packages
-opam install ocamlfind yojson
+opam install ocamlfind yojson zarith
 ```
 
 ## 2.2 Validate semantics
-- **`make macro-test`**: Compiles and runs program-level tests using the Solana official test suite in `tests/rbpf/tests/execution.rs`.
-- **`make micro-test`**: Compiles and runs instruction-level tests using the generated cases (100 tests by default).
+Run from the repository root with Isabelle, AFP Word_Lib, Rust and the OCaml environment above on PATH.
 
-We also provide **`make generator num=X`** to generate X random instruction test cases. For example, to do 100000 micro-test, just run `make generator num=100000; make micro-test`
+```sh
+make semantics-test                    # pinned Rust revision, both suites
+make sbpf-update                       # fetch anza-xyz/sbpf main locally
+make semantics-test                    # compare against that checkout
+make micro-test num=1000 seed=42       # add 1000 reproducible random cases
+make macro-test                        # program-level cases only
+```
+
+The first run initializes the [fork](https://github.com/shenghaoyuan/sbpf) as `origin` and exports the current Isabelle model to `tests/semantics/target/model.ml`. The Rust driver uses the submodule working tree, including local edits. Use `make sbpf-update remote=origin` to select the fork's main branch. On a clean submodule, `git submodule update --init -- tests/sbpf` restores the pinned revision.
+
+- `make micro-test` checks all 256 opcode bytes for each version against Rust's `RequisiteVerifier`. For accepted programs it checks decoding, assembly round trips, registers R0–R10 and PC at every step, and the final interpreter result. Stores are followed by a load.
+- `make macro-test` uses the Rust assembler, upstream packet fixtures, a loop and a registered syscall. The comparison uses the interpreter and mapped input bytes. It does not check JIT execution, memory protection or specific error codes.
+- `make generator num=1000 seed=42` saves a batch in `tests/semantics/target/micro.jsonl` for replay with `make micro-test`. A rebuilt Rust driver regenerates the batch.
+- `make legacy-micro-test` and `make legacy-macro-test` retain the paper's OCaml snapshots and solana_rbpf 0.8.2 fixtures.
 
 ## 2.3 Link to paper
 
