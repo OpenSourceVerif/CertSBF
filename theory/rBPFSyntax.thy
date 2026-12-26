@@ -34,9 +34,26 @@ datatype pqrop2 = BPF_UHMUL | BPF_SHMUL
 
 datatype chunk = Byte | HalfWord | SWord | DWord 
                                                 
-datatype SBPFV = V1 (* The legacy format *) |
- V2 (* The current SOImm *)(* |
- V3  The future format with BTF support *)
+datatype SBPFV = V0 | V1 | V2 | V3 | V4
+
+(* solana-sbpf 0.32.0, src/program.rs. Features are not cumulative. *)
+abbreviation manual_stack_frame_bump :: "SBPFV \<Rightarrow> bool" where
+"manual_stack_frame_bump v \<equiv> v = V1 \<or> v = V2"
+
+abbreviation enable_pqr :: "SBPFV \<Rightarrow> bool" where
+"enable_pqr v \<equiv> v = V2"
+
+abbreviation move_memory_instruction_classes :: "SBPFV \<Rightarrow> bool" where
+"move_memory_instruction_classes v \<equiv> v = V2"
+
+abbreviation static_syscalls :: "SBPFV \<Rightarrow> bool" where
+"static_syscalls v \<equiv> v = V3 \<or> v = V4"
+
+abbreviation enable_jmp32 :: "SBPFV \<Rightarrow> bool" where
+"enable_jmp32 v \<equiv> v = V3 \<or> v = V4"
+
+abbreviation callx_uses_dst_reg :: "SBPFV \<Rightarrow> bool" where
+"callx_uses_dst_reg v \<equiv> v = V3 \<or> v = V4"
 
 datatype bpf_instruction = 
   BPF_LD_IMM            dst_ty imm_ty imm_ty | 
@@ -64,7 +81,8 @@ datatype bpf_instruction =
   BPF_CALL_REG src_ty imm_ty |
   BPF_CALL_IMM src_ty imm_ty |
   
-  BPF_EXIT
+  BPF_EXIT |
+  BPF_JUMP32 condition bpf_ireg snd_op off_ty
   
 type_synonym ebpf_asm = "bpf_instruction list"
   

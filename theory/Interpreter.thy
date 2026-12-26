@@ -11,7 +11,6 @@ subsubsection  \<open> Interpreter State \<close>
 
 record stack_state = 
 call_depth :: u64
-stack_pointer :: u64
 call_frames :: "CallFrame list"
 
 
@@ -32,8 +31,7 @@ fun create_list :: "nat \<Rightarrow> 'a \<Rightarrow> 'a list" where
 )"
 
 definition init_stack_state :: "stack_state" where
-"init_stack_state = \<lparr> call_depth = 0, stack_pointer =
-  (MM_STACK_START + (stack_frame_size * max_call_depth)),
+"init_stack_state = \<lparr> call_depth = 0,
   call_frames = create_list (unat max_call_depth)
     \<lparr> caller_saved_registers = [],
       frame_pointer = 0,
@@ -58,12 +56,13 @@ datatype bpf_state =
 definition init_reg_map :: "reg_map" where
 "init_reg_map = (\<lambda> _. 0)"
 
+definition initial_frame_pointer :: "SBPFV \<Rightarrow> u64" where
+"initial_frame_pointer v = MM_STACK_START +
+  (if manual_stack_frame_bump v then stack_frame_size * max_call_depth else stack_frame_size)"
+
 definition init_bpf_state :: "reg_map \<Rightarrow> mem \<Rightarrow> u64 \<Rightarrow> SBPFV \<Rightarrow> bpf_state" where
 "init_bpf_state rs m n v =
-  BPF_OK 0
-    (rs#BR10 <--
-      (MM_STACK_START + (stack_frame_size * max_call_depth)))
-    m init_stack_state v init_func_map 0 n"
+  BPF_OK 0 (rs#BR10 <-- (initial_frame_pointer v)) m init_stack_state v init_func_map 0 n"
 
 datatype 'a option2 =
   NOK |
@@ -89,22 +88,17 @@ fun eval_snd_op_u64 :: "snd_op \<Rightarrow> reg_map \<Rightarrow> u64" where
 subsection  \<open> ALU \<close>
 
 definition eval_alu32_aux1 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_alu32_aux1 bop dst sop rs is_v1 = (
-  let dv :: i32 = scast (eval_reg dst rs) in (
-  let sv :: i32 = eval_snd_op_i32 sop rs in (
+"eval_alu32_aux1 bop dst sop rs is_v2 = (
+  let dv :: i32 = scast (eval_reg dst rs);
+      sv = eval_snd_op_i32 sop rs;
+      extend = (\<lambda>x::i32. if is_v2 then ucast x else scast x) in
   case bop of
-  BPF_ADD \<Rightarrow> OKS (rs#dst <-- (scast (dv + sv))) |
-  BPF_SUB \<Rightarrow> (
-    case sop of
-    (SOReg i) \<Rightarrow> OKS (rs#dst <-- (scast (dv - sv))) |
-    _ \<Rightarrow> (
-      if is_v1 then
-        OKS (rs#dst <-- (scast (dv - sv))) 
-      else
-        OKS (rs#dst <-- (scast (sv - dv))))) |
-  BPF_MUL \<Rightarrow> OKS (rs#dst <-- (scast (dv * sv))) |
+  BPF_ADD \<Rightarrow> OKS (rs#dst <-- (extend (dv + sv))) |
+  BPF_SUB \<Rightarrow> OKS (rs#dst <-- (extend
+    (case sop of SOImm _ \<Rightarrow> if is_v2 then sv - dv else dv - sv | SOReg _ \<Rightarrow> dv - sv))) |
+  BPF_MUL \<Rightarrow> OKS (rs#dst <-- (extend (dv * sv))) |
   _ \<Rightarrow> OKN
-)))"
+)"
 
 definition eval_alu32_aux2 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> reg_map option2" where
 "eval_alu32_aux2 bop dst sop rs = (
@@ -134,30 +128,33 @@ definition eval_alu32_aux3 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
 )))"
 
 definition eval_alu32 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_alu32 bop dst sop rs is_v1 = (
+"eval_alu32 bop dst sop rs is_v2 = (
   case bop of
-  BPF_ADD   \<Rightarrow> eval_alu32_aux1 bop dst sop rs is_v1 |
-  BPF_SUB   \<Rightarrow> eval_alu32_aux1 bop dst sop rs is_v1 |
-  BPF_MUL   \<Rightarrow> if is_v1 then eval_alu32_aux1 bop dst sop rs is_v1 else OKN  |
-  BPF_DIV   \<Rightarrow> if is_v1 then eval_alu32_aux2 bop dst sop rs else OKN  |
+  BPF_ADD   \<Rightarrow> eval_alu32_aux1 bop dst sop rs is_v2 |
+  BPF_SUB   \<Rightarrow> eval_alu32_aux1 bop dst sop rs is_v2 |
+  BPF_MUL   \<Rightarrow> if \<not> is_v2 then eval_alu32_aux1 bop dst sop rs is_v2 else OKN  |
+  BPF_DIV   \<Rightarrow> if \<not> is_v2 then eval_alu32_aux2 bop dst sop rs else OKN  |
   BPF_OR    \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
   BPF_AND   \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
-  BPF_MOD   \<Rightarrow> if is_v1 then eval_alu32_aux2 bop dst sop rs else OKN  |
+  BPF_MOD   \<Rightarrow> if \<not> is_v2 then eval_alu32_aux2 bop dst sop rs else OKN  |
   BPF_XOR   \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
-  BPF_MOV   \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
+  BPF_MOV   \<Rightarrow> (case sop of
+    SOReg src \<Rightarrow> if is_v2 then OKS (rs#dst <-- (scast (scast (rs src)::i32)))
+                 else eval_alu32_aux2 bop dst sop rs |
+    SOImm _ \<Rightarrow> eval_alu32_aux2 bop dst sop rs) |
   BPF_LSH   \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
   BPF_RSH   \<Rightarrow> eval_alu32_aux2 bop dst sop rs  |
   BPF_ARSH  \<Rightarrow> eval_alu32_aux3 bop dst sop rs 
 )"
 
 definition eval_alu64_aux1 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_alu64_aux1 bop dst sop rs is_v1 = (
+"eval_alu64_aux1 bop dst sop rs is_v2 = (
   let dv :: u64 = eval_reg dst rs in (
   let sv :: u64 = eval_snd_op_u64 sop rs in (
   case bop of
   BPF_ADD \<Rightarrow> OKS (rs#dst <-- (dv+sv)) |
   BPF_SUB \<Rightarrow> (case sop of (SOReg i) \<Rightarrow> OKS (rs#dst <-- (dv - sv)) |
-                           _ \<Rightarrow> (if is_v1 then OKS (rs#dst <-- (dv - sv)) 
+                           _ \<Rightarrow> (if \<not> is_v2 then OKS (rs#dst <-- (dv - sv))
                                 else OKS (rs#dst <-- (sv - dv)))) |
   BPF_MUL \<Rightarrow> OKS (rs#dst <-- (dv * sv)) |
   BPF_DIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
@@ -191,47 +188,38 @@ definition eval_alu64_aux3 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
   _ \<Rightarrow> OKN
 )))"
 
-definition eval_add64_imm_R10 :: "imm_ty \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> stack_state option" where
-"eval_add64_imm_R10 i ss is_v1 = (
-  let sp = stack_pointer ss in 
-    if \<not>is_v1 then
-      Some (ss\<lparr>stack_pointer := sp+(scast i)\<rparr>)
-    else
-      None
-)"
-
 definition eval_alu64 :: "binop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_alu64 bop dst sop rs is_v1 = (
+"eval_alu64 bop dst sop rs is_v2 = (
   case bop of
-  BPF_ADD   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
-  BPF_SUB   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
-  BPF_MUL   \<Rightarrow> if is_v1 then eval_alu64_aux1 bop dst sop rs is_v1 else OKN |
-  BPF_DIV   \<Rightarrow> if is_v1 then eval_alu64_aux1 bop dst sop rs is_v1 else OKN |
-  BPF_OR    \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
-  BPF_AND   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
-  BPF_MOD   \<Rightarrow> if is_v1 then eval_alu64_aux1 bop dst sop rs is_v1 else OKN |
-  BPF_XOR   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
-  BPF_MOV   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v1 |
+  BPF_ADD   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
+  BPF_SUB   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
+  BPF_MUL   \<Rightarrow> if \<not> is_v2 then eval_alu64_aux1 bop dst sop rs is_v2 else OKN |
+  BPF_DIV   \<Rightarrow> if \<not> is_v2 then eval_alu64_aux1 bop dst sop rs is_v2 else OKN |
+  BPF_OR    \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
+  BPF_AND   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
+  BPF_MOD   \<Rightarrow> if \<not> is_v2 then eval_alu64_aux1 bop dst sop rs is_v2 else OKN |
+  BPF_XOR   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
+  BPF_MOV   \<Rightarrow> eval_alu64_aux1 bop dst sop rs is_v2 |
   BPF_LSH   \<Rightarrow> eval_alu64_aux2 bop dst sop rs |
   BPF_RSH   \<Rightarrow> eval_alu64_aux2 bop dst sop rs |
   BPF_ARSH  \<Rightarrow> eval_alu64_aux3 bop dst sop rs
 )"
 
 definition eval_neg32 :: "dst_ty \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_neg32 dst rs is_v1 = (if is_v1 then (let dv::i32 = scast (eval_reg dst rs) in 
+"eval_neg32 dst rs is_v2 = (if \<not> is_v2 then (let dv::i32 = scast (eval_reg dst rs) in
     OKS ( rs#dst <-- (and (ucast(-dv)::u64) (ucast u32_MAX))) )
   else OKN
 )"
 
 definition eval_neg64 :: "dst_ty \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_neg64 dst rs is_v1 = (if is_v1 then (let dv::i64 = scast (eval_reg dst rs) in 
+"eval_neg64 dst rs is_v2 = (if \<not> is_v2 then (let dv::i64 = scast (eval_reg dst rs) in
     OKS ( rs#dst <-- (ucast(-dv)::u64)) )
   else OKN
 )"
 
 definition eval_le :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_le dst imm rs is_v1 = (
-  if is_v1 then (
+"eval_le dst imm rs is_v2 = (
+  if \<not> is_v2 then (
     let dv = eval_reg dst rs in ((
       if imm = 16 then
         case (u16_of_u8_list (u8_list_of_u16 (ucast dv))) of
@@ -249,9 +237,8 @@ definition eval_le :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Right
   else OKN
 )"
 
-definition eval_be :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_be dst imm rs is_v1 = (
-  if is_v1 then (
+definition eval_be :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> reg_map option2" where
+"eval_be dst imm rs = (
     let dv = eval_reg dst rs in ((
       if imm = 16 then
         case (u16_of_u8_list (rev (u8_list_of_u16 (ucast dv)))) of
@@ -265,19 +252,22 @@ definition eval_be :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Right
         case u64_of_u8_list (rev (u8_list_of_u64 (ucast dv))) of
         None \<Rightarrow> OKN |
         Some v \<Rightarrow> OKS (rs#dst <-- v)
-      else OKN)))
-  else OKN
+      else OKN))
 )"
 
 definition eval_hor64 :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_hor64 dst imm rs is_v1 = (
-  if is_v1 then OKN
+"eval_hor64 dst imm rs is_v2 = (
+  if \<not> is_v2 then OKN
   else (
     let dv::u64 = eval_reg dst rs; dv2 = or dv (((ucast imm)::u64) << 32) in 
       OKS (rs#dst <-- dv2))
 )"
 
 subsection  \<open> PQR \<close>
+
+(* Rust signed division truncates toward zero. *)
+definition signed_quotient :: "int \<Rightarrow> int \<Rightarrow> int" where
+"signed_quotient a b = sgn a * sgn b * (abs a div abs b)"
 
 definition eval_pqr32_aux1 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> reg_map option2" where
 "eval_pqr32_aux1 pop dst sop rs  = (
@@ -288,10 +278,10 @@ definition eval_pqr32_aux1 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
   BPF_LMUL \<Rightarrow> OKS (rs#dst <-- (ucast (dv * sv))) |
   BPF_SDIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
                         else if overflow then OKN
-                        else OKS (rs#dst <-- (ucast (dv div sv))) |
+                        else OKS (rs#dst <-- (ucast (of_int (signed_quotient (sint dv) (sint sv)) :: i32))) |
   BPF_SREM \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
                         else if overflow then OKN
-                        else OKS (rs#dst <-- (ucast (dv mod sv))) |
+                        else OKS (rs#dst <-- (ucast (of_int (sgn (sint dv) * (abs (sint dv) mod abs (sint sv))) :: i32))) |
   _ \<Rightarrow> OKN
 )))"
 
@@ -308,8 +298,8 @@ definition eval_pqr32_aux2 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
 )))"
 
 definition eval_pqr32 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_pqr32 pop dst sop rs is_v1 = (
-  if is_v1 then OKN else(
+"eval_pqr32 pop dst sop rs is_v2 = (
+  if \<not> is_v2 then OKN else(
   case pop of
   BPF_LMUL \<Rightarrow> eval_pqr32_aux1 pop dst sop rs  |
   BPF_UDIV \<Rightarrow> eval_pqr32_aux2 pop dst sop rs  | 
@@ -321,9 +311,9 @@ definition eval_pqr32 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Righ
 definition eval_pqr64_aux1 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> reg_map option2" where
 "eval_pqr64_aux1 pop dst sop rs  = (
   let dv :: u64 = eval_reg dst rs in (
-  let sv :: u64 = eval_snd_op_u64 sop rs in (
+  let sv :: u64 = (case sop of SOImm i \<Rightarrow> ucast i | SOReg r \<Rightarrow> rs r) in (
   case pop of
-  BPF_LMUL \<Rightarrow> OKS (rs#dst <-- (ucast (dv * sv))) |  
+  BPF_LMUL \<Rightarrow> OKS (rs#dst <-- (dv * eval_snd_op_u64 sop rs)) |
   BPF_UDIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
                         else OKS (rs#dst <-- (ucast (dv div sv))) | 
   BPF_UREM \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
@@ -339,16 +329,16 @@ definition eval_pqr64_aux2 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \
   case pop of
   BPF_SDIV \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
                         else if overflow then OKN
-                        else OKS (rs#dst <-- (ucast (dv div sv))) | 
+                        else OKS (rs#dst <-- (ucast (of_int (signed_quotient (sint dv) (sint sv)) :: i64))) |
   BPF_SREM \<Rightarrow> if sv = 0 then (case sop of SOImm _ \<Rightarrow> NOK | _ \<Rightarrow> OKN)
                         else if overflow then OKN
-                        else OKS (rs#dst <-- (ucast (dv mod sv))) |
+                        else OKS (rs#dst <-- (ucast (of_int (sgn (sint dv) * (abs (sint dv) mod abs (sint sv))) :: i64))) |
   _ \<Rightarrow> OKN  
 )))"
 
 definition eval_pqr64 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_pqr64 pop dst sop rs is_v1 = (
-  if is_v1 then OKN else(
+"eval_pqr64 pop dst sop rs is_v2 = (
+  if \<not> is_v2 then OKN else(
   case pop of
   BPF_LMUL \<Rightarrow> eval_pqr64_aux1 pop dst sop rs |  
   BPF_UDIV \<Rightarrow> eval_pqr64_aux1 pop dst sop rs | 
@@ -358,16 +348,14 @@ definition eval_pqr64 :: "pqrop \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Righ
 ))"
 
 definition eval_pqr64_2 :: "pqrop2 \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool \<Rightarrow> reg_map option2" where
-"eval_pqr64_2 pop2 dst sop rs is_v1 = (
-  if is_v1 then OKN else(
-  let dv_u :: u128 = ucast (eval_reg dst rs) in (
-  let sv_u :: u128 = ucast (eval_snd_op_u64 sop rs) in (
-  let dv_i :: u128 = ucast (scast (eval_reg dst rs)::i64) in (
-  let sv_i :: u128 = ucast (scast (eval_reg dst rs)::i64) in (
-  case pop2 of
-  BPF_UHMUL \<Rightarrow> OKS (rs#dst <-- (ucast (dv_u * sv_u)>>64)) |
-  BPF_SHMUL \<Rightarrow> OKS (rs#dst <-- (ucast (dv_i * sv_i)>>64)) 
-))))))"
+"eval_pqr64_2 pop2 dst sop rs is_v2 = (
+  if \<not> is_v2 then OKN else(
+  let dv = eval_reg dst rs;
+      product = (case pop2 of
+        BPF_UHMUL \<Rightarrow> uint dv * (case sop of SOImm i \<Rightarrow> uint i | SOReg r \<Rightarrow> uint (rs r)) |
+        BPF_SHMUL \<Rightarrow> sint dv * sint (eval_snd_op_i64 sop rs))
+  in OKS (rs#dst <-- (of_int (drop_bit 64 product)))
+))"
 
 subsection  \<open> MEM \<close>
 
@@ -403,86 +391,54 @@ definition eval_load_imm :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> imm_ty \<
 
 subsection  \<open> JUMP \<close>
 
-definition eval_jmp :: "condition \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> reg_map \<Rightarrow> bool" where
-"eval_jmp cond dst sop rs = (
-  let udv :: u64 = eval_reg dst rs in (
-  let usv :: u64 = eval_snd_op_u64 sop rs in (
-  let sdv :: i64 = scast udv in (
-  let ssv :: i64 = eval_snd_op_i64 sop rs in (
-  case cond of
-  Eq  \<Rightarrow> udv = usv |
-  Gt  \<Rightarrow> udv > usv |
-  Ge  \<Rightarrow> udv \<ge> usv |
-  Lt  \<Rightarrow> udv < usv |
-  Le  \<Rightarrow> udv \<le> usv |
-  SEt \<Rightarrow> and udv usv\<noteq>0 |
-  Ne  \<Rightarrow> udv \<noteq> usv |
-  SGt \<Rightarrow> ssv <s sdv |
-  SGe \<Rightarrow> ssv \<le>s sdv |
-  SLt \<Rightarrow> sdv <s ssv |
-  SLe \<Rightarrow> sdv \<le>s ssv ))))
+definition eval_jmp :: "condition \<Rightarrow> 'a::len word \<Rightarrow> 'a word \<Rightarrow> bool" where
+"eval_jmp cond x y = (case cond of
+  Eq  \<Rightarrow> x = y |
+  Gt  \<Rightarrow> x > y |
+  Ge  \<Rightarrow> x \<ge> y |
+  Lt  \<Rightarrow> x < y |
+  Le  \<Rightarrow> x \<le> y |
+  SEt \<Rightarrow> and x y \<noteq> 0 |
+  Ne  \<Rightarrow> x \<noteq> y |
+  SGt \<Rightarrow> y <s x |
+  SGe \<Rightarrow> y \<le>s x |
+  SLt \<Rightarrow> x <s y |
+  SLe \<Rightarrow> x \<le>s y
 )"
 
 subsection  \<open> CALL \<close>
 
-definition frame_stride :: "bool \<Rightarrow> u64" where
-"frame_stride gaps = (if gaps then stack_frame_size * 2 else stack_frame_size)"
-
-definition push_frame:: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> bool \<Rightarrow> stack_state option \<times> reg_map" where 
-"push_frame rs ss is_v1 pc enable_stack_frame_gaps = (
-  let npc = pc +1 in
-  let fp = eval_reg BR10 rs in
-  let caller = [eval_reg BR6 rs, eval_reg BR7 rs,
-                eval_reg BR8 rs, eval_reg BR9 rs] in
-  let frame = \<lparr> caller_saved_registers = caller,
-                frame_pointer = fp, target_pc = npc\<rparr> in 
-  let update1 = call_depth ss +1 in (
-    if update1 = max_call_depth then (None, rs)
-    else (
-      let update2 =
-        if is_v1 then
-          stack_pointer ss + frame_stride enable_stack_frame_gaps
-        else
-          stack_pointer ss;  
-        update3 = (call_frames ss)[unat(call_depth ss):= frame] in
-      let stack = Some \<lparr> call_depth = update1, stack_pointer = update2,
-        call_frames = update3\<rparr>;
-        reg = rs#BR10 <-- update2 in
-          (stack, reg)
-)))"
-
-definition eval_call_reg :: "src_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow>
-  func_map \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> (u64 \<times> reg_map \<times> stack_state) option" where
-"eval_call_reg src imm rs ss is_v1 pc fm enable_stack_frame_gaps program_vm_addr = (
-  case u4_to_bpf_ireg (ucast imm) of
-  None \<Rightarrow> None |
-  Some iv \<Rightarrow> (
-    let pc1 = if is_v1 then eval_reg iv rs else eval_reg src rs in  
-    let (x, rs') = push_frame rs ss is_v1 pc enable_stack_frame_gaps in
-      case x of
-      None \<Rightarrow> None |
-      Some ss' \<Rightarrow> 
-        if pc1 < program_vm_addr then None else (
-          let next_pc = (pc1 - program_vm_addr)div (of_nat INSN_SIZE) in 
-            Some (next_pc, rs', ss')
-          ))
+definition push_frame :: "reg_map \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow> u64 \<Rightarrow>
+    (reg_map \<times> stack_state) option" where
+"push_frame rs ss v pc = (
+  let fp = rs BR10;
+      frame = \<lparr>caller_saved_registers = [rs BR6, rs BR7, rs BR8, rs BR9],
+               frame_pointer = fp, target_pc = pc + 1\<rparr>;
+      depth = call_depth ss in
+  if depth + 1 \<ge> max_call_depth then None else
+    Some ((if manual_stack_frame_bump v then rs else (rs#BR10 <-- (fp + stack_frame_size))),
+          ss\<lparr>call_depth := depth + 1,
+             call_frames := (call_frames ss)[unat depth := frame]\<rparr>)
 )"
 
-definition eval_call_imm :: "u64 \<Rightarrow> src_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> func_map \<Rightarrow> bool \<Rightarrow> (u64 \<times> reg_map \<times> stack_state) option" where
-"eval_call_imm pc src imm rs ss is_v1 fm enable_stack_frame_gaps = (
-  let pc_option =
-    if src = BR0 then
-      get_function_registry (ucast imm) fm
-    else
-      Some (ucast imm) in
-  case pc_option of
-  None \<Rightarrow> None |
-  Some npc \<Rightarrow> (
-    let (x, rs') = push_frame rs ss is_v1 pc enable_stack_frame_gaps in (
-      case x of
-      None \<Rightarrow> None |
-      Some ss' \<Rightarrow> Some (npc, rs', ss')
-    ))
+(* CALLX uses the immediate register index in V0/V1. The decoder selects
+   the src field in V2 and the dst field in V3/V4. *)
+definition eval_call_reg :: "bpf_ireg \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> SBPFV \<Rightarrow> u64 \<Rightarrow> u64 option" where
+"eval_call_reg reg imm rs v program_vm_addr = (
+  let target = (if v = V2 \<or> callx_uses_dst_reg v then Some reg
+                else if imm < 10 then u4_to_bpf_ireg (ucast imm) else None) in
+  case target of None \<Rightarrow> None | Some r \<Rightarrow>
+    if r = BR10 \<or> rs r < program_vm_addr then None
+    else Some ((rs r - program_vm_addr) div of_nat INSN_SIZE)
+)"
+
+type_synonym syscall_map = "(func_key, reg_map \<Rightarrow> mem \<Rightarrow> (u64 \<times> mem) option) map"
+
+definition eval_call_imm :: "u64 \<Rightarrow> src_ty \<Rightarrow> imm_ty \<Rightarrow> SBPFV \<Rightarrow> func_map \<Rightarrow> u64 option" where
+"eval_call_imm pc src imm v fm = (
+  if static_syscalls v then
+    (if src = BR1 then Some (pc + 1 + scast imm) else None)
+  else get_function_registry (ucast imm) fm
 )"
 
 definition pop_frame:: "stack_state \<Rightarrow> CallFrame" where 
@@ -490,8 +446,8 @@ definition pop_frame:: "stack_state \<Rightarrow> CallFrame" where
 
 subsection  \<open> EXIT \<close>
                                        
-definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<Rightarrow> bool \<Rightarrow> (u64 \<times> reg_map \<times> stack_state)" where
-"eval_exit rs ss is_v1 enable_stack_frame_gaps = (
+definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> (u64 \<times> reg_map \<times> stack_state)" where
+"eval_exit rs ss = (
   let x = call_depth ss-1 in
   let frame = pop_frame ss in
   let rs'= (((((
@@ -500,54 +456,49 @@ definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> bool \<
               #BR8  <-- ((caller_saved_registers frame)!(2)))
               #BR7  <-- ((caller_saved_registers frame)!(1)))
               #BR6  <-- ((caller_saved_registers frame)!(0))) in 
-  let y =
-    if is_v1 then
-      stack_pointer ss - frame_stride enable_stack_frame_gaps
-    else
-      stack_pointer ss in 
-  let ss' = \<lparr>call_depth = x, stack_pointer = y, call_frames = call_frames ss\<rparr> in
+  let ss' = ss\<lparr>call_depth := x\<rparr> in
   let pc = target_pc frame in 
     (pc, rs', ss')
 )"
 
 subsection  \<open> step \<close>
 
-fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarrow> mem \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow>
-  func_map \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> bpf_state" where
-"step pc ins rs m ss sv fm enable_stack_frame_gaps program_vm_addr cur_cu remain_cu = (
-  let is_v1 = (case sv of V1 \<Rightarrow> True | _ \<Rightarrow> False) in
+fun step :: "nat \<Rightarrow> u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarrow> mem \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow>
+  func_map \<Rightarrow> syscall_map \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> bpf_state" where
+"step prog_len pc ins rs m ss sv fm syscalls program_vm_addr cur_cu remain_cu = (
+  let is_v2 = (sv = V2) in
   case ins of
   BPF_ALU bop d sop \<Rightarrow> (
-    case eval_alu32 bop d sop rs is_v1 of
+    case eval_alu32 bop d sop rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_ALU64 bop d sop \<Rightarrow> (
-    case eval_alu64 bop d sop rs is_v1 of
+    case eval_alu64 bop d sop rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_ADD_STK i \<Rightarrow> (
-    case eval_add64_imm_R10 i ss is_v1 of
-    None \<Rightarrow> BPF_Err |
-    Some ss' \<Rightarrow> BPF_OK (pc+1) rs m ss' sv fm (cur_cu+1) remain_cu ) |
+  BPF_ADD_STK i \<Rightarrow>
+    (if manual_stack_frame_bump sv then
+       BPF_OK (pc+1) (rs#BR10 <-- (rs BR10 + scast i)) m ss sv fm (cur_cu+1) remain_cu
+     else BPF_EFlag) |
   BPF_LE dst imm \<Rightarrow> (
-    case eval_le dst imm rs is_v1 of
+    case eval_le dst imm rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_BE dst imm \<Rightarrow> (
-    case eval_be dst imm rs is_v1 of
+    case eval_be dst imm rs of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_NEG32_REG dst \<Rightarrow> (
-    case eval_neg32 dst rs is_v1 of
+    case eval_neg32 dst rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_NEG64_REG dst \<Rightarrow> (
-    case eval_neg64 dst rs is_v1 of
+    case eval_neg64 dst rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) | 
@@ -560,25 +511,26 @@ fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarro
     None \<Rightarrow> BPF_EFlag |
     Some m' \<Rightarrow> BPF_OK (pc+1) rs m' ss sv fm (cur_cu+1) remain_cu) |
   BPF_LD_IMM dst imm1 imm2  \<Rightarrow> (
+    if is_v2 then BPF_EFlag else
     let rs' = eval_load_imm dst imm1 imm2 rs in
       BPF_OK (pc+2) rs' m ss sv fm (cur_cu+1) remain_cu) |
   BPF_PQR pop dst sop \<Rightarrow> (
-    case eval_pqr32 pop dst sop rs is_v1 of
+    case eval_pqr32 pop dst sop rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_PQR64 pop dst sop \<Rightarrow> (
-    case eval_pqr64 pop dst sop rs is_v1 of
+    case eval_pqr64 pop dst sop rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_PQR2 pop dst sop \<Rightarrow> (
-    case eval_pqr64_2 pop dst sop rs is_v1 of
+    case eval_pqr64_2 pop dst sop rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
   BPF_HOR64_IMM dst imm \<Rightarrow> (
-    case eval_hor64 dst imm rs is_v1 of
+    case eval_hor64 dst imm rs is_v2 of
     NOK \<Rightarrow> BPF_Err |
     OKN \<Rightarrow> BPF_EFlag |
     OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu) |
@@ -586,19 +538,31 @@ fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarro
   BPF_JA off  \<Rightarrow>
     BPF_OK (pc + scast off + 1) rs m ss sv fm (cur_cu+1) remain_cu |
 
-  BPF_JUMP cond bpf_ireg snd_op off  \<Rightarrow> (
-    if eval_jmp cond bpf_ireg snd_op rs  then
-      BPF_OK (pc + scast off + 1) rs m ss sv fm (cur_cu+1) remain_cu
-    else
-      BPF_OK (pc + 1) rs m ss sv fm (cur_cu+1) remain_cu) |
+  BPF_JUMP cond dst sop off \<Rightarrow>
+    BPF_OK (pc + 1 + (if eval_jmp cond (rs dst) (eval_snd_op_u64 sop rs)
+                     then scast off else 0)) rs m ss sv fm (cur_cu+1) remain_cu |
+  BPF_JUMP32 cond dst sop off \<Rightarrow>
+    (if enable_jmp32 sv then
+       BPF_OK (pc + 1 + (if eval_jmp cond (ucast (rs dst)) (eval_snd_op_u32 sop rs)
+                        then scast off else 0)) rs m ss sv fm (cur_cu+1) remain_cu
+     else BPF_EFlag) |
   BPF_CALL_IMM src imm \<Rightarrow> (
-    case eval_call_imm pc src imm rs ss is_v1 fm enable_stack_frame_gaps of
+    let callback = (if static_syscalls sv \<and> src \<noteq> BR0 then None else syscalls (ucast imm));
+        target = eval_call_imm pc src imm sv fm;
+        result = (case callback of None \<Rightarrow> Some (rs BR0, m) | Some f \<Rightarrow> f rs m) in
+    case result of None \<Rightarrow> BPF_EFlag | Some (ret, m') \<Rightarrow> (
+      let rs' = (rs#BR0 <-- ret) in
+      case target of
+        None \<Rightarrow> (case callback of None \<Rightarrow> BPF_EFlag | Some _ \<Rightarrow> BPF_OK (pc+1) rs' m' ss sv fm (cur_cu+1) remain_cu) |
+        Some npc \<Rightarrow> if (unat npc + 1) * INSN_SIZE > prog_len then BPF_EFlag else (case push_frame rs' ss sv pc of
+          None \<Rightarrow> BPF_EFlag |
+          Some (regs, stk) \<Rightarrow> BPF_OK npc regs m' stk sv fm (cur_cu+1) remain_cu))) |
+  BPF_CALL_REG reg imm \<Rightarrow> (
+    case eval_call_reg reg imm rs sv program_vm_addr of
     None \<Rightarrow> BPF_EFlag |
-    Some (pc, rs', ss') \<Rightarrow> BPF_OK pc rs' m ss' sv fm (cur_cu+1) remain_cu ) |
-  BPF_CALL_REG src imm \<Rightarrow> (
-    case eval_call_reg src imm rs ss is_v1 pc fm enable_stack_frame_gaps program_vm_addr of
-    None \<Rightarrow> BPF_EFlag |
-    Some (pc', rs', ss') \<Rightarrow> BPF_OK pc' rs' m ss' sv fm (cur_cu+1) remain_cu ) |
+    Some npc \<Rightarrow> if (unat npc + 1) * INSN_SIZE > prog_len then BPF_EFlag else (case push_frame rs ss sv pc of
+      None \<Rightarrow> BPF_EFlag |
+      Some (regs, stk) \<Rightarrow> BPF_OK npc regs m stk sv fm (cur_cu+1) remain_cu)) |
   BPF_EXIT \<Rightarrow> (
     if call_depth ss = 0 then
       if cur_cu >  remain_cu then
@@ -606,13 +570,13 @@ fun step :: "u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarro
       else
         BPF_Success (rs BR0)
     else (
-      let (pc', rs', ss') = eval_exit rs ss is_v1 enable_stack_frame_gaps in
+      let (pc', rs', ss') = eval_exit rs ss in
         BPF_OK pc' rs' m ss' sv fm (cur_cu+1) remain_cu)) 
 )"
 
-fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarrow> bool \<Rightarrow> u64 \<Rightarrow> bpf_state" where
+fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarrow> syscall_map \<Rightarrow> u64 \<Rightarrow> bpf_state" where
 "bpf_interp 0 _ _ _ _ = BPF_EFlag" | 
-"bpf_interp (Suc n) prog st enable_stack_frame_gaps program_vm_addr = (
+"bpf_interp (Suc n) prog st syscalls program_vm_addr = (
   case st of
   BPF_EFlag \<Rightarrow> BPF_EFlag |
   BPF_Err \<Rightarrow> BPF_Err |
@@ -622,12 +586,12 @@ fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarro
       if cur_cu \<ge> remain_cu then
         BPF_EFlag
       else
-        case bpf_find_instr (unat pc) prog of
+        case bpf_find_instr sv (unat pc) prog of
         None \<Rightarrow> BPF_EFlag |
         Some ins \<Rightarrow>
-          let st1 = step pc ins rs m ss sv fm enable_stack_frame_gaps program_vm_addr cur_cu remain_cu in 
+          let st1 = step (length prog) pc ins rs m ss sv fm syscalls program_vm_addr cur_cu remain_cu in
           bpf_interp n prog st1
-            enable_stack_frame_gaps program_vm_addr
+            syscalls program_vm_addr
     else BPF_EFlag))"
 
 definition int_to_u8_list :: "int list \<Rightarrow> u8 list" where
@@ -653,12 +617,17 @@ definition intlist_to_reg_map :: "int list \<Rightarrow> reg_map" where
               BR10\<Rightarrow> of_int (l!10)
 )"
 
+definition sbpf_version :: "int \<Rightarrow> SBPFV option" where
+"sbpf_version n = (if n = 0 then Some V0 else if n = 1 then Some V1
+  else if n = 2 then Some V2 else if n = 3 then Some V3 else if n = 4 then Some V4 else None)"
+
 definition bpf_interp_test ::
   "int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> bool \<Rightarrow> bool" where
 "bpf_interp_test lp lm lc v fuel res is_ok = (
+  case sbpf_version v of None \<Rightarrow> False | Some sv \<Rightarrow>
   let st1 = bpf_interp (nat (fuel+1)) (int_to_u8_list lp)
     (init_bpf_state init_reg_map (u8_list_to_mem (int_to_u8_list lm) )
-      (of_int (fuel+1)) (if v = 1 then V1 else V2)) True 0x100000000 in
+      (of_int fuel) sv) Map.empty 0x100000000 in
     if is_ok then (
       case st1 of
       BPF_Success v \<Rightarrow> v = of_int res |
@@ -688,18 +657,16 @@ definition u8_list_to_mem_plus :: "u8 list \<Rightarrow> mem" where
 definition step_test ::
   "int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> bool" where
 "step_test lp lr lm lc v fuel ipc i res = (
-  if of_int res = i64_MIN then True else 
+  case sbpf_version v of None \<Rightarrow> False | Some sv \<Rightarrow>
   let prog  = int_to_u8_list lp in
-  let rs    = ((intlist_to_reg_map lr)#BR10 <--
-      (MM_STACK_START + (stack_frame_size * max_call_depth))) in
+  let rs    = ((intlist_to_reg_map lr)#BR10 <-- (initial_frame_pointer sv)) in
   let m     = u8_list_to_mem (int_to_u8_list lm) in
   let stk   = init_stack_state in
-  let sv    = if v = 1 then V1 else V2 in
   let fm    = init_func_map in (
-    case bpf_find_instr 0 prog of
+    case bpf_find_instr sv 0 prog of
     None \<Rightarrow> False |
     Some ins0 \<Rightarrow> 
-      let st1 = step 0 ins0 rs m stk sv fm True 0x100000000 0 3 in
+      let st1 = step (length prog) 0 ins0 rs m stk sv fm Map.empty 0x100000000 0 3 in
         if prog!(0) = 0x18 \<or> length lp = 8 then ( \<comment> \<open> for ALU,branch, memory load \<close>
           case st1 of
           BPF_OK pc1 rs1 _ _ _ _ _ _ \<Rightarrow> (pc1 = of_int ipc) \<and> (rs1 (int_to_bpf_ireg i) = of_int res) |
@@ -707,10 +674,10 @@ definition step_test ::
         else if length lp = 16 then ( \<comment> \<open> for memory store \<close>
           case st1 of
           BPF_OK pc1 rs1 m1 ss1 sv1 fm1 cur_cu1 remain_cu1 \<Rightarrow> (
-            case bpf_find_instr 1 prog of
+            case bpf_find_instr sv1 1 prog of
             None \<Rightarrow> False |
             Some ins1 \<Rightarrow> (
-              case step pc1 ins1 rs1 m1 ss1 sv1 fm1 True 0x100000000 1 2 of
+              case step (length prog) pc1 ins1 rs1 m1 ss1 sv1 fm1 Map.empty 0x100000000 1 2 of
               BPF_OK pc2 rs2 _ _ _ _ _ _ \<Rightarrow> (pc2 = of_int ipc) \<and> (rs2 (int_to_bpf_ireg i) = of_int res) |
               _ \<Rightarrow> False ) ) |
           _ \<Rightarrow> False )

@@ -43,13 +43,11 @@ definition check_imm_nonzero :: "snd_op \<Rightarrow> bool" where
     SOReg _ \<Rightarrow> True
 )"
 
-definition check_jmp_offset :: "off_ty \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> bool" where
-" check_jmp_offset o1 insn_ptr len = (
-  let (dst_ptr::i64) = (of_nat insn_ptr) + ((scast o1)::i64) + 1 in
-    if 0 \<le> dst_ptr \<and> dst_ptr < (of_nat len) then True
-    else False
+definition check_jmp_offset :: "bpf_bin \<Rightarrow> off_ty \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> bool" where
+"check_jmp_offset l off pc len = (
+  let target = int pc + 1 + sint off in
+    0 \<le> target \<and> nat target < len \<and> l ! (nat target * INSN_SIZE) \<noteq> 0
 )"
-
 
 definition check_load_dw :: "bpf_bin \<Rightarrow> nat \<Rightarrow> bool" where
 "check_load_dw l insn_ptr = (
@@ -61,10 +59,10 @@ definition check_load_dw :: "bpf_bin \<Rightarrow> nat \<Rightarrow> bool" where
 
 definition verify_one :: "bpf_instruction \<Rightarrow> bpf_bin \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> SBPFV \<Rightarrow>
  func_map \<Rightarrow> bool \<Rightarrow> bool" where
-"verify_one insn l len insn_ptr sbpf_version fr reject_callx_r10 = (
+"verify_one insn l insn_ptr len sbpf_version fr reject_unregistered_static_syscalls = (
   case insn of
   BPF_LD_IMM  dst i1 i2    \<Rightarrow> (
-    if sbpf_version = V1 then
+    if sbpf_version \<noteq> V2 then
       check_load_dw l insn_ptr
     else
       False) |
@@ -73,15 +71,15 @@ definition verify_one :: "bpf_instruction \<Rightarrow> bpf_bin \<Rightarrow> na
 
   BPF_ST  _ _ _ _  \<Rightarrow> True |
 
-  BPF_ADD_STK _ \<Rightarrow> sbpf_version \<noteq> V1 |
+  BPF_ADD_STK i \<Rightarrow> manual_stack_frame_bump sbpf_version \<and> and i 63 = 0 |
 
   BPF_ALU bop dst sop \<Rightarrow> (
     case bop of
-    BPF_MUL \<Rightarrow> if sbpf_version = V1 then True else False |
+    BPF_MUL \<Rightarrow> if sbpf_version \<noteq> V2 then True else False |
 
-    BPF_DIV \<Rightarrow> if sbpf_version = V1 then check_imm_nonzero sop
+    BPF_DIV \<Rightarrow> if sbpf_version \<noteq> V2 then check_imm_nonzero sop
                else False |
-    BPF_MOD \<Rightarrow> if sbpf_version = V1 then check_imm_nonzero sop
+    BPF_MOD \<Rightarrow> if sbpf_version \<noteq> V2 then check_imm_nonzero sop
                else False |
 
     BPF_LSH \<Rightarrow> (
@@ -99,10 +97,10 @@ definition verify_one :: "bpf_instruction \<Rightarrow> bpf_bin \<Rightarrow> na
     _ \<Rightarrow> True
   ) |
 
-  BPF_NEG32_REG _ \<Rightarrow> if sbpf_version = V1 then True else False |
+  BPF_NEG32_REG _ \<Rightarrow> if sbpf_version \<noteq> V2 then True else False |
 
   BPF_LE dst i \<Rightarrow>
-    if sbpf_version = V1 then
+    if sbpf_version \<noteq> V2 then
       if i = 16 \<or> i = 32 \<or> i = 64 then True
       else False
     else False |
@@ -112,11 +110,11 @@ definition verify_one :: "bpf_instruction \<Rightarrow> bpf_bin \<Rightarrow> na
 
   BPF_ALU64 bop dst sop \<Rightarrow> (
     case bop of
-    BPF_MUL \<Rightarrow> if sbpf_version = V1 then True else False |
+    BPF_MUL \<Rightarrow> if sbpf_version \<noteq> V2 then True else False |
 
-    BPF_DIV \<Rightarrow> if sbpf_version = V1 then check_imm_nonzero sop
+    BPF_DIV \<Rightarrow> if sbpf_version \<noteq> V2 then check_imm_nonzero sop
                else False |
-    BPF_MOD \<Rightarrow> if sbpf_version = V1 then check_imm_nonzero sop
+    BPF_MOD \<Rightarrow> if sbpf_version \<noteq> V2 then check_imm_nonzero sop
                else False |
 
     BPF_LSH \<Rightarrow> (
@@ -134,47 +132,40 @@ definition verify_one :: "bpf_instruction \<Rightarrow> bpf_bin \<Rightarrow> na
     _ \<Rightarrow> True
   ) |
 
-  BPF_NEG64_REG _ \<Rightarrow> if sbpf_version = V1 then True else False |
+  BPF_NEG64_REG _ \<Rightarrow> if sbpf_version \<noteq> V2 then True else False |
 
-  BPF_HOR64_IMM _ _ \<Rightarrow> if sbpf_version \<noteq> V1 then True else False |
+  BPF_HOR64_IMM _ _ \<Rightarrow> if sbpf_version = V2 then True else False |
 
-  BPF_PQR     pop dst sop \<Rightarrow> if sbpf_version = V1 then False else (
+  BPF_PQR     pop dst sop \<Rightarrow> if enable_pqr sbpf_version then (
     case pop of
     BPF_UDIV \<Rightarrow> check_imm_nonzero sop |
     BPF_UREM \<Rightarrow> check_imm_nonzero sop |
     BPF_SDIV \<Rightarrow> check_imm_nonzero sop |
     BPF_SREM \<Rightarrow> check_imm_nonzero sop |
     _ \<Rightarrow> True
-  ) |
+  ) else False |
 
-  BPF_PQR64   pop dst sop \<Rightarrow> if sbpf_version = V1 then False else (
+  BPF_PQR64   pop dst sop \<Rightarrow> if enable_pqr sbpf_version then (
     case pop of
     BPF_UDIV \<Rightarrow> check_imm_nonzero sop |
     BPF_UREM \<Rightarrow> check_imm_nonzero sop |
     BPF_SDIV \<Rightarrow> check_imm_nonzero sop |
     BPF_SREM \<Rightarrow> check_imm_nonzero sop |
     _ \<Rightarrow> True
-  ) |
+  ) else False |
 
-  BPF_PQR2 pop2 dst sop \<Rightarrow> if sbpf_version = V1 then False else True |
+  BPF_PQR2 pop2 dst sop \<Rightarrow> enable_pqr sbpf_version |
 
-  BPF_JA off \<Rightarrow> check_jmp_offset off insn_ptr len |
-  BPF_JUMP cop dst sop off \<Rightarrow> check_jmp_offset off insn_ptr len |
-  BPF_CALL_IMM src i1 \<Rightarrow> (
-    if sbpf_version \<noteq> V1 \<and> src \<noteq> BR0 then (
-      case fr (ucast i1) of
-      None \<Rightarrow> False |
-      Some _ \<Rightarrow> True
-      )
-    else True) |
-
-  BPF_CALL_REG src i1 \<Rightarrow> (
-    let (reg::i64) = if sbpf_version \<noteq> V1 then ucast (bpf_ireg2u4 src)
-                     else (scast i1) in
-      if reg < 0 \<or> 10 < reg \<or> (reg = 10 \<and> reject_callx_r10) then
-        False
-      else True
-  ) |
+  BPF_JA off \<Rightarrow> check_jmp_offset l off insn_ptr len |
+  BPF_JUMP cop dst sop off \<Rightarrow> check_jmp_offset l off insn_ptr len |
+  BPF_JUMP32 cop dst sop off \<Rightarrow>
+    enable_jmp32 sbpf_version \<and> check_jmp_offset l off insn_ptr len |
+  BPF_CALL_IMM src i \<Rightarrow>
+    (static_syscalls sbpf_version \<and> reject_unregistered_static_syscalls \<and> src = BR0
+      \<longrightarrow> fr (ucast i) \<noteq> None) |
+  BPF_CALL_REG reg i \<Rightarrow>
+    (if sbpf_version = V2 \<or> callx_uses_dst_reg sbpf_version
+     then reg \<noteq> BR10 else i < 10) |
 
   BPF_EXIT \<Rightarrow> True
 )"
@@ -199,43 +190,31 @@ definition check_registers :: "bpf_bin \<Rightarrow> bool \<Rightarrow> nat \<Ri
   let reg = l!(pc*INSN_SIZE + 1) in
   let dst = unsigned_bitfield_extract_u8 0 4 reg in
   let src = unsigned_bitfield_extract_u8 4 4 reg in
-    if src > 10 then
-      False
-    else
-      if (0 \<le> dst \<and> dst \<le> 9) \<or> (dst = 10 \<and> store = True) then
-        True
-      else
-        if dst = 11 \<and> sbpf_version \<noteq> V1 \<and> op = 0x07 then
-          True
-        else
-          False
+    src \<le> 10 \<and> (dst < 10 \<or> (dst = 10 \<and>
+      (store \<or> (manual_stack_frame_bump sbpf_version \<and> op = 0x07))))
 )"
 
-(** if pc \<noteq> (len div INSN_SIZE) then False else True  *)
 fun verifier_aux :: "nat \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> bpf_bin \<Rightarrow> SBPFV \<Rightarrow>
  func_map \<Rightarrow> bool \<Rightarrow> bool" where
-"verifier_aux fuel pc len l sbpf_version fr reject_callx_r10 = (
+"verifier_aux fuel pc len l sv fr reject_unregistered_static_syscalls = (
+  if pc = len then True else
   case fuel of
   0 \<Rightarrow> False |
   Suc n \<Rightarrow> (
-    case bpf_find_instr pc l of
+    case bpf_find_instr sv pc l of
     None \<Rightarrow> False |
     Some ins \<Rightarrow>
-      if verify_one ins l pc len sbpf_version fr reject_callx_r10 then
-        if check_registers l (is_store ins) pc sbpf_version then
-          verifier_aux n (if is_lddw_imm ins then pc + 2 else pc + 1)
-            len l sbpf_version fr reject_callx_r10
-        else
-          False
-      else
-        False
+      verify_one ins l pc len sv fr reject_unregistered_static_syscalls \<and>
+      check_registers l (is_store ins) pc sv \<and>
+      verifier_aux n (if is_lddw_imm ins then pc + 2 else pc + 1)
+        len l sv fr reject_unregistered_static_syscalls
     )
 )"
 
 definition verifier :: "bpf_bin \<Rightarrow> SBPFV \<Rightarrow> func_map \<Rightarrow> bool \<Rightarrow> bool" where
-"verifier l sbpf_version fr reject_callx_r10 = (
+"verifier l sbpf_version fr reject_unregistered_static_syscalls = (
   if check_prog_len l then
-    verifier_aux (length l div INSN_SIZE) 0 (length l div INSN_SIZE) l sbpf_version fr reject_callx_r10
+    verifier_aux (length l div INSN_SIZE) 0 (length l div INSN_SIZE) l sbpf_version fr reject_unregistered_static_syscalls
   else
     False
 )"
