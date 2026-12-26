@@ -181,7 +181,8 @@ definition cond_of_u8 :: "u8 \<Rightarrow> testcond option" where
   (and first argument), the second suffix describes the second argument.
 *)
 
-datatype instruction =
+(* Generating the unused case_transfer rule is costly for this large datatype. *)
+datatype (plugins del: transfer) instruction =
   (** Moves *)
 
     Pmovl_rr ireg ireg       (**r [mov] (integer) *)
@@ -350,6 +351,14 @@ type_synonym x64_asm = "instruction list"
 type_synonym x64_bin = "u8 list"
 
 lemma u8_of_ireg_of_u8_iff: "(u8_of_ireg r = i) = (ireg_of_u8 i = Some r)"
-  by (cases r, auto simp add: ireg_of_u8_def)
+proof
+  assume "u8_of_ireg r = i"
+  then show "ireg_of_u8 i = Some r"
+    by (hypsubst, cases r, simp_all add: ireg_of_u8_def)
+next
+  assume "ireg_of_u8 i = Some r"
+  then show "u8_of_ireg r = i"
+    by (simp add: ireg_of_u8_def split: if_split_asm)
+qed
 
 end

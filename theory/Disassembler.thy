@@ -1,7 +1,7 @@
 theory Disassembler
 imports
   Main
-  rBPFCommType rBPFSyntax
+  rBPFCommType rBPFSyntax Assembler
 begin
 
 definition disassemble_lddw :: "ebpf_binary \<Rightarrow> ebpf_binary \<Rightarrow> bpf_instruction option" where
@@ -532,5 +532,19 @@ fun disassemble :: "ebpf_abin \<Rightarrow> ebpf_asm option" where
       case disassemble t of
       None \<Rightarrow> None |
       Some t2 \<Rightarrow> Some (ins#t2)) )"
+
+fun disassemble_sbpf :: "SBPFV \<Rightarrow> ebpf_abin \<Rightarrow> ebpf_asm option" where
+"disassemble_sbpf _ [] = Some []" |
+"disassemble_sbpf v (b#bs) = (
+  if bpf_opc b = 0x18 then
+    (if v = V2 then None else case bs of [] \<Rightarrow> None | b'#rest \<Rightarrow>
+      (if bpf_opc b' \<noteq> 0 then None else
+       case u4_to_bpf_ireg (bpf_dst b) of None \<Rightarrow> None | Some d \<Rightarrow>
+         map_option ((#) (BPF_LD_IMM d (bpf_imm b) (bpf_imm b'))) (disassemble_sbpf v rest)))
+  else
+    case rbpf_decoder v (bpf_opc b) (bpf_dst b) (bpf_src b) (bpf_off b) (bpf_imm b) of
+      None \<Rightarrow> None |
+      Some i \<Rightarrow> map_option ((#) i) (disassemble_sbpf v bs)
+)"
 
 end

@@ -1,4 +1,11 @@
-session Solana_rBPF = Main +
-  options [timeout = 600]
+session Solana_rBPF in theory = HOL +
+  sessions Word_Lib "HOL-Library"
   theories
-    rBPFSyntax
+    Interpreter
+    verifier
+    Disassembler
+
+session CertSBF_Validation in "tests/semantics" = Solana_rBPF +
+  sessions "HOL-Library"
+  theories Validation
+  export_files (in "target") [2] "**:code/**"

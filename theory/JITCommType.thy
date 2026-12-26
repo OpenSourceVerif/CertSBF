@@ -109,38 +109,11 @@ definition bpf_to_x64_reg:: "bpf_ireg \<Rightarrow> ireg" where
 )"
 
 lemma bpf_to_x64_reg_corr2[simp]:" bpf_to_x64_reg r1 \<noteq> bpf_to_x64_reg r2  \<longrightarrow> r1 \<noteq> r2 "
-  apply(unfold bpf_to_x64_reg_def)
-  apply(rule impI)
-  apply(cases r1)
-    apply(cases r2, simp_all)
-           apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-         apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-       apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  done
+  by (rule impI, rule notI, erule notE, erule arg_cong)
 
 lemma bpf_to_x64_reg_corr[simp]:" r1 \<noteq> r2 \<longrightarrow> bpf_to_x64_reg r1 \<noteq> bpf_to_x64_reg r2 "
-  apply(unfold bpf_to_x64_reg_def)
-  apply(rule impI)
-  apply(cases r1)
-    apply(cases r2, simp_all)
-           apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-         apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-       apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  apply(cases r2, simp_all)
-    apply(cases r2, simp_all)
-  done
+  by (cases r1; cases r2;
+      simp only: bpf_to_x64_reg_def bpf_ireg.case ireg.distinct simp_thms)
 
 definition per_jit_sub_reg64 :: "bpf_ireg \<Rightarrow> bpf_ireg \<Rightarrow> x64_bin option" where
 "per_jit_sub_reg64 dst src = (
@@ -162,7 +135,7 @@ definition per_jit_xor_reg64 :: "bpf_ireg \<Rightarrow> bpf_ireg \<Rightarrow> x
 
 definition per_jit_neg_reg64 :: "bpf_ireg \<Rightarrow> SBPFV \<Rightarrow> x64_bin option" where
 "per_jit_neg_reg64 dst sv = (
-  case sv of V1 \<Rightarrow> None | V2 \<Rightarrow>  
+  if sv = V2 then None else
     let ins = Pnegq (bpf_to_x64_reg dst) in
     x64_encode ins
 )"
@@ -252,17 +225,21 @@ definition per_jit_ja :: "off_ty \<Rightarrow> x64_bin option" where
     x64_encode ins
 )"
 
-definition per_jit_conditional_jump_reg64 :: "u64 \<Rightarrow> condition \<Rightarrow> reg_map \<Rightarrow> bpf_ireg \<Rightarrow> bpf_ireg \<Rightarrow> off_ty \<Rightarrow> x64_bin option" where
-"per_jit_conditional_jump_reg64 pc cond rs dst src off = (
-  let tcond = (case cond of Eq \<Rightarrow> Some Cond_e | Ne \<Rightarrow> Some Cond_ne
-  | Lt \<Rightarrow> Some Cond_b | Le \<Rightarrow> Some Cond_be | Ge \<Rightarrow> Some Cond_ae | Gt \<Rightarrow> Some Cond_a
-  | SLt \<Rightarrow> Some Cond_l | SLe \<Rightarrow> Some Cond_le | SGe \<Rightarrow> Some Cond_ge | SGt \<Rightarrow> Some Cond_g
-  | _ \<Rightarrow> None ) in
-  let t_pc = ucast pc + ucast off; t_pc' = get_relative_offset t_pc; 
-      ins_prefix = if tcond \<noteq> None then [Pcmpq_rr (bpf_to_x64_reg src) (bpf_to_x64_reg dst)]
-                   else [Ptestq_rr (bpf_to_x64_reg src) (bpf_to_x64_reg dst)] ;
-      ins = if tcond \<noteq> None then  [Pjcc (Option.the tcond) t_pc' ] else [Pjcc Cond_e t_pc']
-      in x64_encodes_suffix (ins_prefix@ins)
+definition per_jit_conditional_jump :: "u64 \<Rightarrow> bool \<Rightarrow> condition \<Rightarrow> bpf_ireg \<Rightarrow> snd_op \<Rightarrow> off_ty \<Rightarrow> x64_bin option" where
+"per_jit_conditional_jump pc narrow cond dst sop off = (
+  let cc = (case cond of Eq \<Rightarrow> Cond_e | Ne \<Rightarrow> Cond_ne | SEt \<Rightarrow> Cond_ne
+           | Lt \<Rightarrow> Cond_b | Le \<Rightarrow> Cond_be | Ge \<Rightarrow> Cond_ae | Gt \<Rightarrow> Cond_a
+           | SLt \<Rightarrow> Cond_l | SLe \<Rightarrow> Cond_le | SGe \<Rightarrow> Cond_ge | SGt \<Rightarrow> Cond_g);
+      rd = bpf_to_x64_reg dst;
+      cmp = (case sop of
+        SOReg src \<Rightarrow> (let r = bpf_to_x64_reg src in
+          if cond = SEt then (if narrow then Ptestl_rr r rd else Ptestq_rr r rd)
+          else (if narrow then Pcmpl_rr r rd else Pcmpq_rr r rd)) |
+        SOImm k \<Rightarrow>
+          if cond = SEt then (if narrow then Ptestl_ri rd (ucast k) else Ptestq_ri rd (ucast k))
+          else (if narrow then Pcmpl_ri rd (ucast k) else Pcmpq_ri rd (ucast k)));
+      target = get_relative_offset (ucast pc + 1 + scast off)
+  in x64_encodes_suffix [cmp, Pjcc cc target]
 )"
 
 definition per_jit_load_reg64 :: "bpf_ireg \<Rightarrow> bpf_ireg \<Rightarrow> memory_chunk \<Rightarrow> off_ty \<Rightarrow>x64_bin option" where
@@ -285,15 +262,19 @@ fun per_jit_ins ::" u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Ri
   BPF_ALU64 BPF_AND dst (SOReg src) \<Rightarrow> (per_jit_and_reg64 dst src) |
   BPF_ALU64 BPF_MOV dst (SOReg src) \<Rightarrow> (per_jit_mov_reg64 dst src) |
   BPF_NEG64_REG dst \<Rightarrow> (per_jit_neg_reg64 dst sv) |
-  BPF_ALU64 BPF_MUL dst (SOReg src) \<Rightarrow> (per_jit_mul_reg64 dst src) |
+  BPF_ALU64 BPF_MUL dst (SOReg src) \<Rightarrow> (if enable_pqr sv then None else per_jit_mul_reg64 dst src) |
+  BPF_PQR64 BPF_LMUL dst (SOReg src) \<Rightarrow> (if enable_pqr sv then per_jit_mul_reg64 dst src else None) |
   BPF_ALU64 BPF_LSH dst (SOReg src) \<Rightarrow> (per_jit_shift_reg64 4 dst src) |
   BPF_ALU64 BPF_RSH dst (SOReg src) \<Rightarrow> (per_jit_shift_reg64 5 dst src) |
   BPF_ALU64 BPF_ARSH dst (SOReg src) \<Rightarrow> (per_jit_shift_reg64 7 dst src) | \<comment> \<open>
   BPF_ALU64 BPF_MOD dst (SOReg src) \<Rightarrow> (per_jit_div_and_mod_reg64 False dst src) | \<close>
-  BPF_ALU64 BPF_DIV dst (SOReg src) \<Rightarrow> (per_jit_div_and_mod_reg64 True dst src) |
+  BPF_ALU64 BPF_DIV dst (SOReg src) \<Rightarrow> (if enable_pqr sv then None else per_jit_div_and_mod_reg64 True dst src) |
+  BPF_PQR64 BPF_UDIV dst (SOReg src) \<Rightarrow> (if enable_pqr sv then per_jit_div_and_mod_reg64 True dst src else None) |
   BPF_LDX chk dst src off  \<Rightarrow> (per_jit_load_reg64 dst src chk off )|
   BPF_JA off \<Rightarrow> per_jit_ja off |
-  BPF_JUMP cond dst (SOReg src) ofs \<Rightarrow> per_jit_conditional_jump_reg64 pc cond rs dst src ofs |
+  BPF_JUMP cond dst sop ofs \<Rightarrow> per_jit_conditional_jump pc False cond dst sop ofs |
+  BPF_JUMP32 cond dst sop ofs \<Rightarrow>
+    (if enable_jmp32 sv then per_jit_conditional_jump pc True cond dst sop ofs else None) |
   _ \<Rightarrow> None
 )"
 
@@ -310,8 +291,8 @@ fun jit_compile :: "nat \<Rightarrow> u64 \<Rightarrow> bpf_bin \<Rightarrow> re
   JIT_Success \<Rightarrow> JIT_Success |
   JIT_EFlag \<Rightarrow> JIT_EFlag |
   JIT_OK jprog rs sv \<Rightarrow> (
-    if unat pc < length prog then
-        case bpf_find_instr (unat pc) prog of 
+    if unat pc * INSN_SIZE < length prog then
+        case bpf_find_instr sv (unat pc) prog of
           None \<Rightarrow> JIT_Err |
           Some ins \<Rightarrow> jit_compile fuel (pc+1) prog rs (jit_compile_aux pc ins rs sv jprog)      
     else JIT_Err))"

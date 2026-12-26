@@ -1,0 +1,4 @@
+[submodule "tests/sbpf"]
+	path = tests/sbpf
+	url = https://github.com/shenghaoyuan/sbpf.git
+	branch = main

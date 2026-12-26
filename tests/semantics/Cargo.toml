@@ -1,0 +1,10 @@
+[package]
+name = "certsbf-semantics"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+solana-sbpf = { path = "../sbpf", features = ["dev-context-only-utils", "tracer"] }
+rand = "0.8"
+serde_json = "1"

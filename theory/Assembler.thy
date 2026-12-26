@@ -3,7 +3,7 @@ section \<open> Solana rBPF assembler formalization \<close>
 theory Assembler
 imports
   Main
-  rBPFCommType rBPFSyntax
+  rBPFCommType rBPFSyntax rBPFDecoder
 begin
 
 subsection \<open> basic instruction check \<close>
@@ -239,5 +239,47 @@ fun assemble :: "ebpf_asm \<Rightarrow> ebpf_abin option" where
         None \<Rightarrow> None |
         Some h_i2 \<Rightarrow> Some (h_i#h_i2#tl_i))|
        _ \<Rightarrow> Some (h_i#tl_i) )) )"
+
+subsection \<open> Versioned sBPF encoding \<close>
+
+fun memory_size_bits :: "memory_chunk \<Rightarrow> u8" where
+"memory_size_bits M8 = 0x20" |
+"memory_size_bits M16 = 0x30" |
+"memory_size_bits M32 = 0x80" |
+"memory_size_bits M64 = 0x90"
+
+definition assemble_sbpf_instruction :: "SBPFV \<Rightarrow> bpf_instruction \<Rightarrow> ebpf_binary option" where
+"assemble_sbpf_instruction v i = (
+  let ordinary = assemble_one_instruction i;
+      encoded = (case i of
+        BPF_LDX ck d r off \<Rightarrow> if move_memory_instruction_classes v then
+          insn (memory_size_bits ck + 0x0c) (bpf_ireg2u4 d) (bpf_ireg2u4 r) off 0 else ordinary |
+        BPF_ST ck d (SOImm k) off \<Rightarrow> if move_memory_instruction_classes v then
+          insn (memory_size_bits ck + 0x07) (bpf_ireg2u4 d) 0 off k else ordinary |
+        BPF_ST ck d (SOReg r) off \<Rightarrow> if move_memory_instruction_classes v then
+          insn (memory_size_bits ck + 0x0f) (bpf_ireg2u4 d) (bpf_ireg2u4 r) off 0 else ordinary |
+        BPF_ADD_STK k \<Rightarrow> insn 0x07 10 0 0 k |
+        BPF_JUMP32 c d (SOImm k) off \<Rightarrow>
+          insn (condition2opcode_imm c + 1) (bpf_ireg2u4 d) 0 off k |
+        BPF_JUMP32 c d (SOReg r) off \<Rightarrow>
+          insn (condition2opcode_reg c + 1) (bpf_ireg2u4 d) (bpf_ireg2u4 r) off 0 |
+        BPF_CALL_REG r k \<Rightarrow> if callx_uses_dst_reg v then insn 0x8d (bpf_ireg2u4 r) 0 0 k
+                            else ordinary |
+        _ \<Rightarrow> ordinary)
+  in case encoded of None \<Rightarrow> None | Some b \<Rightarrow>
+    (case i of BPF_LD_IMM _ _ _ \<Rightarrow> if v = V2 then None else Some b |
+     _ \<Rightarrow> if rbpf_decoder v (bpf_opc b) (bpf_dst b) (bpf_src b) (bpf_off b) (bpf_imm b) = Some i
+          then Some b else None)
+)"
+
+fun assemble_sbpf :: "SBPFV \<Rightarrow> ebpf_asm \<Rightarrow> ebpf_abin option" where
+"assemble_sbpf _ [] = Some []" |
+"assemble_sbpf v (i#is) = (
+  case assemble_sbpf_instruction v i of None \<Rightarrow> None | Some b \<Rightarrow>
+    (case i of BPF_LD_IMM _ _ hi \<Rightarrow>
+       (case insn 0 0 0 0 hi of None \<Rightarrow> None | Some b' \<Rightarrow>
+         map_option (\<lambda>bs. b#b'#bs) (assemble_sbpf v is)) |
+     _ \<Rightarrow> map_option ((#) b) (assemble_sbpf v is))
+)"
 
 end

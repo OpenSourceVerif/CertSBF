@@ -2,6 +2,8 @@
 
 ## Folder Structure
 
-- **`./rbpf`**: Contains the original Solana eBPF VM and custom  mechanism for program (`interpreter_test`) and instruction-level (`step_test`) testing.
+- **`./sbpf`** contains the pinned Rust interpreter submodule.
+- **`./semantics`** compares the Rust interpreter and the current Isabelle export. See [validation commands](../README.md#22-validate-semantics).
+- **`./rbpf`** retains the legacy Solana eBPF VM and the paper’s program and instruction tests.
 - **`./data`**: Stores all benchmarks and test data.
--  **`./exec-semantics`**: holds the OCaml code extracted from Isabelle/HOL and associated glue code.
+- **`./exec_semantics`** holds the legacy OCaml snapshots and glue code.

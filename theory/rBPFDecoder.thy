@@ -4,16 +4,17 @@ imports
   rBPFCommType rBPFSyntax ebpf
 begin
                                                                     
-definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i16 \<Rightarrow> i32 \<Rightarrow> bpf_instruction option" where
-"rbpf_decoder opc dv sv off imm  = (
-  if opc = 0x07 then
-    if dv = 11 then
-      Some (BPF_ADD_STK imm)
-    else (
-      case u4_to_bpf_ireg dv of
-      None \<Rightarrow> None |
-      Some dst \<Rightarrow>
-        Some (BPF_ALU64 BPF_ADD dst (SOImm imm)) )
+(* Class 6 denotes PQR in V2 and conditional JMP32 in V3 and V4.
+   The latter share their condition and operand bits with JMP64. *)
+definition rbpf_decoder :: "SBPFV \<Rightarrow> u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i16 \<Rightarrow> i32 \<Rightarrow> bpf_instruction option" where
+"rbpf_decoder v raw dv sv off imm = (
+  let class6 = (and raw 7 = 6);
+      j32 = (class6 \<and> enable_jmp32 v);
+      jump = (if j32 then BPF_JUMP32 else BPF_JUMP);
+      opc = (if j32 then raw - 1 else raw);
+      moved = move_memory_instruction_classes v in
+  if class6 \<and> \<not> enable_pqr v \<and> \<not> j32 then None
+  else if j32 \<and> opc \<in> {0x05, 0x85, 0x8d, 0x95} then None
   else (
     case u4_to_bpf_ireg dv of
     None \<Rightarrow> None |
@@ -21,31 +22,34 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
       case u4_to_bpf_ireg sv of
       None \<Rightarrow> None |
       Some src \<Rightarrow>
-        if opc = 0x71 then
+        if opc = 0x07 then
+          if dst = BR10 \<and> manual_stack_frame_bump v then Some (BPF_ADD_STK imm)
+          else Some (BPF_ALU64 BPF_ADD dst (SOImm imm))
+        else if opc = (if moved then 0x2c else 0x71) then
           Some (BPF_LDX M8  dst src         off)
-        else if opc = 0x69 then
+        else if opc = (if moved then 0x3c else 0x69) then
           Some (BPF_LDX M16 dst src         off)
-        else if opc = 0x61 then
+        else if opc = (if moved then 0x8c else 0x61) then
           Some (BPF_LDX M32 dst src         off)
-        else if opc = 0x79 then
+        else if opc = (if moved then 0x9c else 0x79) then
           Some (BPF_LDX M64 dst src         off)
   
-        else if opc = 0x72 then
+        else if opc = (if moved then 0x27 else 0x72) then
           Some (BPF_ST  M8  dst (SOImm imm) off)
-        else if opc = 0x6a then
+        else if opc = (if moved then 0x37 else 0x6a) then
           Some (BPF_ST  M16 dst (SOImm imm) off)
-        else if opc = 0x62 then
+        else if opc = (if moved then 0x87 else 0x62) then
           Some (BPF_ST  M32 dst (SOImm imm) off)
-        else if opc = 0x7a then
+        else if opc = (if moved then 0x97 else 0x7a) then
           Some (BPF_ST  M64 dst (SOImm imm) off)
   
-        else if opc = 0x73 then
+        else if opc = (if moved then 0x2f else 0x73) then
           Some (BPF_ST  M8  dst (SOReg src) off)
-        else if opc = 0x6b then
+        else if opc = (if moved then 0x3f else 0x6b) then
           Some (BPF_ST  M16 dst (SOReg src) off)
-        else if opc = 0x63 then
+        else if opc = (if moved then 0x8f else 0x63) then
           Some (BPF_ST  M32 dst (SOReg src) off)
-        else if opc = 0x7b then
+        else if opc = (if moved then 0x9f else 0x7b) then
           Some (BPF_ST  M64 dst (SOReg src) off)
   
         else if opc = 0x04 then
@@ -56,13 +60,13 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
           Some (BPF_ALU BPF_SUB   dst (SOImm imm))
         else if opc = 0x1c then
           Some (BPF_ALU BPF_SUB   dst (SOReg src))
-        else if opc = 0x24 then
+        else if opc = 0x24 \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_MUL   dst (SOImm imm))
-        else if opc = 0x2c then
+        else if opc = 0x2c \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_MUL   dst (SOReg src))
-        else if opc = 0x34 then
+        else if opc = 0x34 \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_DIV   dst (SOImm imm))
-        else if opc = 0x3c then
+        else if opc = 0x3c \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_DIV   dst (SOReg src))
         else if opc = 0x44 then
           Some (BPF_ALU BPF_OR    dst (SOImm imm))
@@ -81,12 +85,12 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
         else if opc = 0x7c then
           Some (BPF_ALU BPF_RSH   dst (SOReg src))
 
-        else if opc = 0x84 then
+        else if opc = 0x84 \<and> v \<noteq> V2 then
           Some (BPF_NEG32_REG     dst)
 
-        else if opc = 0x94 then
+        else if opc = 0x94 \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_MOD   dst (SOImm imm))
-        else if opc = 0x9c then
+        else if opc = 0x9c \<and> v \<noteq> V2 then
           Some (BPF_ALU BPF_MOD   dst (SOReg src))
         else if opc = 0xa4 then
           Some (BPF_ALU BPF_XOR   dst (SOImm imm))
@@ -101,28 +105,23 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
         else if opc = 0xcc then
           Some (BPF_ALU BPF_ARSH  dst (SOReg src))
 
-        else if opc = 0xd4 then
+        else if opc = 0xd4 \<and> v \<noteq> V2 then
           Some (BPF_LE            dst imm)
         else if opc = 0xdc then
           Some (BPF_BE            dst imm)
-\<comment>\<open>
-      else if opc = 0x07 then
-        if bpf_off bi = 0 \<and> bpf_src bi = 0 then
-          Some (BPF_ALU64 BPF_ADD dst (SOImm imm))
-        else None \<close>
         else if opc = 0x0f then
           Some (BPF_ALU64 BPF_ADD dst (SOReg src))
         else if opc = 0x17 then
           Some (BPF_ALU64 BPF_SUB dst (SOImm imm))
         else if opc = 0x1f then
           Some (BPF_ALU64 BPF_SUB dst (SOReg src))
-        else if opc = 0x27 then
+        else if opc = 0x27 \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_MUL dst (SOImm imm))
-        else if opc = 0x2f then
+        else if opc = 0x2f \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_MUL dst (SOReg src))
-        else if opc = 0x37 then
+        else if opc = 0x37 \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_DIV dst (SOImm imm))
-        else if opc = 0x3f then
+        else if opc = 0x3f \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_DIV dst (SOReg src))
         else if opc = 0x47 then
           Some (BPF_ALU64 BPF_OR  dst (SOImm imm))
@@ -141,12 +140,12 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
         else if opc = 0x7f then
           Some (BPF_ALU64 BPF_RSH dst (SOReg src))
 
-        else if opc = 0x87 then
+        else if opc = 0x87 \<and> v \<noteq> V2 then
           Some (BPF_NEG64_REG     dst)
 
-        else if opc = 0x97 then
+        else if opc = 0x97 \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_MOD dst (SOImm imm))
-        else if opc = 0x9f then
+        else if opc = 0x9f \<and> v \<noteq> V2 then
           Some (BPF_ALU64 BPF_MOD dst (SOReg src))
         else if opc = 0xa7 then
           Some (BPF_ALU64 BPF_XOR dst (SOImm imm))
@@ -161,7 +160,7 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
         else if opc = 0xcf then
           Some (BPF_ALU64 BPF_ARSH  dst (SOReg src))
 
-        else if opc = 0xf7 then
+        else if opc = 0xf7 \<and> v = V2 then
           Some (BPF_HOR64_IMM     dst imm)
 
         else if opc = 0x86 then
@@ -222,52 +221,52 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
           Some (BPF_JA off)
 
         else if opc = 0x15 then
-          Some (BPF_JUMP Eq  dst (SOImm imm) off)
+          Some (jump Eq  dst (SOImm imm) off)
         else if opc = 0x1d then
-          Some (BPF_JUMP Eq  dst (SOReg src)          off)
+          Some (jump Eq  dst (SOReg src)          off)
         else if opc = 0x25 then
-          Some (BPF_JUMP Gt  dst (SOImm imm) off)
+          Some (jump Gt  dst (SOImm imm) off)
         else if opc = 0x2d then
-          Some (BPF_JUMP Gt  dst (SOReg src)          off)
+          Some (jump Gt  dst (SOReg src)          off)
         else if opc = 0x35 then
-          Some (BPF_JUMP Ge  dst (SOImm imm) off)
+          Some (jump Ge  dst (SOImm imm) off)
         else if opc = 0x3d then
-          Some (BPF_JUMP Ge  dst (SOReg src)          off)
+          Some (jump Ge  dst (SOReg src)          off)
         else if opc = 0xa5 then
-          Some (BPF_JUMP Lt  dst (SOImm imm) off)
+          Some (jump Lt  dst (SOImm imm) off)
         else if opc = 0xad then
-          Some (BPF_JUMP Lt  dst (SOReg src)          off)
+          Some (jump Lt  dst (SOReg src)          off)
         else if opc = 0xb5 then
-          Some (BPF_JUMP Le  dst (SOImm imm) off)
+          Some (jump Le  dst (SOImm imm) off)
         else if opc = 0xbd then
-          Some (BPF_JUMP Le  dst (SOReg src)          off)
+          Some (jump Le  dst (SOReg src)          off)
         else if opc = 0x45 then
-          Some (BPF_JUMP SEt dst (SOImm imm) off)
+          Some (jump SEt dst (SOImm imm) off)
         else if opc = 0x4d then
-          Some (BPF_JUMP SEt dst (SOReg src)          off)
+          Some (jump SEt dst (SOReg src)          off)
         else if opc = 0x55 then
-          Some (BPF_JUMP Ne  dst (SOImm imm) off)
+          Some (jump Ne  dst (SOImm imm) off)
         else if opc = 0x5d then
-          Some (BPF_JUMP Ne  dst (SOReg src)          off)
+          Some (jump Ne  dst (SOReg src)          off)
         else if opc = 0x65 then
-          Some (BPF_JUMP SGt dst (SOImm imm) off)
+          Some (jump SGt dst (SOImm imm) off)
         else if opc = 0x6d then
-          Some (BPF_JUMP SGt dst (SOReg src)          off)
+          Some (jump SGt dst (SOReg src)          off)
         else if opc = 0x75 then
-          Some (BPF_JUMP SGe  dst (SOImm imm) off)
+          Some (jump SGe  dst (SOImm imm) off)
         else if opc = 0x7d then
-          Some (BPF_JUMP SGe  dst (SOReg src)          off)
+          Some (jump SGe  dst (SOReg src)          off)
         else if opc = 0xc5 then
-          Some (BPF_JUMP SLt dst (SOImm imm) off)
+          Some (jump SLt dst (SOImm imm) off)
         else if opc = 0xcd then
-          Some (BPF_JUMP SLt dst (SOReg src)          off)
+          Some (jump SLt dst (SOReg src)          off)
         else if opc = 0xd5 then
-          Some (BPF_JUMP SLe dst (SOImm imm) off)
+          Some (jump SLe dst (SOImm imm) off)
         else if opc = 0xdd then
-          Some (BPF_JUMP SLe dst (SOReg src)          off)
+          Some (jump SLe dst (SOReg src)          off)
 
         else if opc = 0x8d then
-          Some (BPF_CALL_REG src imm)
+          Some (BPF_CALL_REG (if callx_uses_dst_reg v then dst else src) imm)
         else if opc = 0x85 then
           Some (BPF_CALL_IMM src imm)
 
@@ -277,16 +276,14 @@ definition rbpf_decoder :: "u8 \<Rightarrow> u4 \<Rightarrow> u4 \<Rightarrow> i
           None ))
 )"
 
-definition bpf_find_instr :: "nat \<Rightarrow> u8 list \<Rightarrow> bpf_instruction option" where
-"bpf_find_instr pc l = (
+definition bpf_find_instr :: "SBPFV \<Rightarrow> nat \<Rightarrow> u8 list \<Rightarrow> bpf_instruction option" where
+"bpf_find_instr v pc l = (
   let npc= pc*INSN_SIZE in
+  if length l < npc + INSN_SIZE then None else
   let op = l!(npc) in
   let reg = l!(npc+1) in
   let dst = unsigned_bitfield_extract_u8 0 4 reg in
   let src = unsigned_bitfield_extract_u8 4 4 reg in
-    if length l < npc+7 then
-      None
-    else
       case u16_of_u8_list [l!(npc+2), l!(npc+3)] of
       None \<Rightarrow> None |
       Some off_v \<Rightarrow> (
@@ -296,7 +293,7 @@ definition bpf_find_instr :: "nat \<Rightarrow> u8 list \<Rightarrow> bpf_instru
           let (off::i16) = scast off_v in
           let (imm::i32) = scast i1 in
             if op = 0x18 then
-              if length l < npc+15 then
+              if v = V2 \<or> length l < npc + 2 * INSN_SIZE then
                 None
               else
                 case u32_of_u8_list [l!(npc+12), l!(npc+13), l!(npc+14), l!(npc+15)] of
@@ -308,11 +305,11 @@ definition bpf_find_instr :: "nat \<Rightarrow> u8 list \<Rightarrow> bpf_instru
                     Some dst_r \<Rightarrow> (
                       Some (BPF_LD_IMM dst_r imm imm2)))
             else
-              rbpf_decoder op (ucast dst) (ucast src) off imm
+              rbpf_decoder v op (ucast dst) (ucast src) off imm
     )
 )"
 
 (*
-value "bpf_find_instr 0 [0x07::u8,0x0B,0x00,0x00,0x01,0x02,0x03,0x04] "
+value "bpf_find_instr V1 0 [0x07::u8,0x0B,0x00,0x00,0x01,0x02,0x03,0x04] "
 *)
 end
