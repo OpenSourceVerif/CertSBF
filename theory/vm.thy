@@ -3,12 +3,24 @@ section \<open> VM \<close>
 theory vm
 imports
   Main
-  rBPFCommType rBPFSyntax
+  rBPFCommType rBPFSyntax ebpf
 begin
 
 abbreviation "max_call_depth:: usize \<equiv> 64"
 
 abbreviation "stack_frame_size:: usize \<equiv> 4096"
+
+record vm_config =
+  frame_size :: nat
+  depth_limit :: nat
+  slot_bits :: nat
+
+definition default_config :: vm_config where
+"default_config = \<lparr>frame_size = unat stack_frame_size, depth_limit = unat max_call_depth,
+  slot_bits = VIRTUAL_ADDRESS_BITS\<rparr>"
+
+definition stack_size :: "vm_config \<Rightarrow> nat" where
+"stack_size c = frame_size c * depth_limit c"
 
 abbreviation "instruction_meter_checkpoint_distance:: usize \<equiv> 10000"
 

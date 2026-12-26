@@ -2,6 +2,7 @@ session Solana_rBPF in theory = HOL +
   sessions Word_Lib "HOL-Library"
   theories
     Interpreter
+    MemoryProof
     verifier
     Disassembler
 

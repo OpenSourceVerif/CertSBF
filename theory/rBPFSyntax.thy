@@ -55,6 +55,12 @@ abbreviation enable_jmp32 :: "SBPFV \<Rightarrow> bool" where
 abbreviation callx_uses_dst_reg :: "SBPFV \<Rightarrow> bool" where
 "callx_uses_dst_reg v \<equiv> v = V3 \<or> v = V4"
 
+abbreviation enable_lower_rodata_vaddr :: "SBPFV \<Rightarrow> bool" where
+"enable_lower_rodata_vaddr v \<equiv> v = V3 \<or> v = V4"
+
+definition aligned_memory_regions :: "SBPFV \<Rightarrow> nat" where
+"aligned_memory_regions v = (if v = V4 then 3082 else 5)"
+
 datatype bpf_instruction = 
   BPF_LD_IMM            dst_ty imm_ty imm_ty | 
   (* BPF_LDX class *)

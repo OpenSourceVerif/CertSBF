@@ -13,6 +13,12 @@ definition SCRATCH_REGS :: nat where
 definition INSN_SIZE :: nat where 
 "INSN_SIZE = 8"
 
+abbreviation "VIRTUAL_ADDRESS_BITS :: nat \<equiv> 32"
+abbreviation "MM_REGION_SIZE :: u64 \<equiv> 0x100000000"
+abbreviation "MM_RODATA_START :: u64 \<equiv> 0"
+abbreviation "MM_BYTECODE_START :: u64 \<equiv> MM_REGION_SIZE"
+abbreviation "MM_HEAP_START :: u64 \<equiv> 0x300000000"
+abbreviation "MM_INPUT_START :: u64 \<equiv> 0x400000000"
 abbreviation "MM_STACK_START:: u64 \<equiv> 0x200000000"
 
 (*
