@@ -9,9 +9,6 @@ begin
 
 subsubsection  \<open> Interpreter State \<close>
 
-record stack_state = 
-call_depth :: u64
-call_frames :: "CallFrame list"
 
 
 definition eval_reg :: "dst_ty \<Rightarrow> reg_map \<Rightarrow> u64" where
@@ -24,45 +21,23 @@ translations
   "_upd_reg a b c" => "a(b := c)"
 
 
-fun create_list :: "nat \<Rightarrow> 'a \<Rightarrow> 'a list" where
-"create_list 0 _ = []" |
-"create_list (Suc n) def_v = (
-  [def_v] @ (create_list n def_v)
-)"
-
-definition init_stack_state :: "stack_state" where
-"init_stack_state = \<lparr> call_depth = 0,
-  call_frames = create_list (unat max_call_depth)
-    \<lparr> caller_saved_registers = [],
-      frame_pointer = 0,
-      target_pc = 0 \<rparr> \<rparr>"
-(* create_list 4 0 *)
-
-abbreviation "MM_INPUT_START :: u64 \<equiv> 0x400000000"
-
-
-(*
-record rbpf_state =
-registers :: reg_map
-memory_mapping :: mem
-stack :: stack_state *)
-
-datatype bpf_state =
-  BPF_OK u64 reg_map mem stack_state SBPFV func_map u64 u64 | (**r normal state *)
-  BPF_Success u64 |
-  BPF_EFlag | (**r find bugs at runtime *)
-  BPF_Err  (**r bad thing *)
+definition init_stack_state :: "vm_config \<Rightarrow> stack_state" where
+"init_stack_state cfg = \<lparr>call_depth = 0,
+  call_frames = replicate (depth_limit cfg)
+    \<lparr>caller_saved_registers = [], frame_pointer = 0, target_pc = 0\<rparr>\<rparr>"
 
 definition init_reg_map :: "reg_map" where
-"init_reg_map = (\<lambda> _. 0)"
+"init_reg_map = (\<lambda>_. 0)"
 
-definition initial_frame_pointer :: "SBPFV \<Rightarrow> u64" where
-"initial_frame_pointer v = MM_STACK_START +
-  (if manual_stack_frame_bump v then stack_frame_size * max_call_depth else stack_frame_size)"
+definition initial_frame_pointer :: "vm_config \<Rightarrow> SBPFV \<Rightarrow> u64" where
+"initial_frame_pointer cfg v = MM_STACK_START +
+  of_nat (if manual_stack_frame_bump v then stack_size cfg else frame_size cfg)"
 
-definition init_bpf_state :: "reg_map \<Rightarrow> mem \<Rightarrow> u64 \<Rightarrow> SBPFV \<Rightarrow> bpf_state" where
-"init_bpf_state rs m n v =
-  BPF_OK 0 (rs#BR10 <-- (initial_frame_pointer v)) m init_stack_state v init_func_map 0 n"
+definition init_bpf_state :: "vm_environment \<Rightarrow> reg_map \<Rightarrow> memory_mapping \<Rightarrow> u64 \<Rightarrow> bpf_state" where
+"init_bpf_state env rs m n = (
+  let cfg = config m; fp = initial_frame_pointer cfg (mapping_version m)
+  in BPF_OK \<lparr>machine_pc = entry_pc (executable env), machine_regs = rs(BR10 := fp),
+             machine_stack = init_stack_state cfg, runtime = initial_runtime m n\<rparr>)"
 
 datatype 'a option2 =
   NOK |
@@ -359,28 +334,22 @@ definition eval_pqr64_2 :: "pqrop2 \<Rightarrow> dst_ty \<Rightarrow> snd_op \<R
 
 subsection  \<open> MEM \<close>
 
-definition eval_store :: "memory_chunk \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow> off_ty \<Rightarrow> reg_map \<Rightarrow> mem \<Rightarrow> mem option" where
-"eval_store chk dst sop off rs mem = (
-  let dv :: i64 = scast (eval_reg dst rs) in (
-  let vm_addr :: u64 = ucast (dv + (scast off)) in (  
-  let sv :: u64 = eval_snd_op_u64 sop rs in ( \<comment> \<open> TODO: sv is signed for imm and unsigned for src reg? \<close>
-  (storev chk mem vm_addr (memory_chunk_value_of_u64 chk sv))
-))))"
+definition eval_store :: "access_violation_handler \<Rightarrow> memory_chunk \<Rightarrow> dst_ty \<Rightarrow> snd_op \<Rightarrow>
+    off_ty \<Rightarrow> reg_map \<Rightarrow> runtime_state \<Rightarrow> unit access_result" where
+"eval_store h chk dst sop off rs t =
+  MemoryAccess.store (Some h) chk (rs dst + scast off)
+    (memory_chunk_value_of_u64 chk (eval_snd_op_u64 sop rs)) t"
 
-
-definition eval_load :: "memory_chunk \<Rightarrow> dst_ty \<Rightarrow> src_ty \<Rightarrow> off_ty \<Rightarrow> reg_map \<Rightarrow> mem \<Rightarrow> reg_map option" where
-"eval_load chk dst sop off rs mem = (
-  let sv :: u64 = eval_snd_op_u64 (SOReg sop) rs in (
-  let vm_addr :: u64 = sv + (scast off) in (  
-  let v = loadv chk mem vm_addr in (
-    case v of 
-    None \<Rightarrow> None |
-    Some Vundef \<Rightarrow>  None | 
-    Some (Vlong v) \<Rightarrow>  Some (rs#dst <-- v) |
-    Some (Vint v) \<Rightarrow> Some (rs#dst <-- (ucast v)) |
-    Some (Vshort v) \<Rightarrow> Some (rs#dst <-- (ucast v)) |
-    Some (Vbyte v) \<Rightarrow> Some (rs#dst <-- (ucast v))
-))))"
+definition eval_load :: "access_violation_handler \<Rightarrow> memory_chunk \<Rightarrow> dst_ty \<Rightarrow> src_ty \<Rightarrow>
+    off_ty \<Rightarrow> reg_map \<Rightarrow> runtime_state \<Rightarrow> reg_map access_result" where
+"eval_load h chk dst src off rs t = (
+  let (result,t') = MemoryAccess.load (Some h) chk (rs src + scast off) t
+  in case result of Err e \<Rightarrow> (Err e,t') | Ok v \<Rightarrow>
+    (case v of Vundef \<Rightarrow> (Err InvalidInstruction,t')
+     | Vlong x \<Rightarrow> (Ok (rs(dst := x)),t')
+     | Vint x \<Rightarrow> (Ok (rs(dst := ucast x)),t')
+     | Vshort x \<Rightarrow> (Ok (rs(dst := ucast x)),t')
+     | Vbyte x \<Rightarrow> (Ok (rs(dst := ucast x)),t')))"
 
 definition eval_load_imm :: "dst_ty \<Rightarrow> imm_ty \<Rightarrow> imm_ty \<Rightarrow> reg_map \<Rightarrow> reg_map" where
 "eval_load_imm dst imm1 imm2 rs = (
@@ -408,15 +377,15 @@ definition eval_jmp :: "condition \<Rightarrow> 'a::len word \<Rightarrow> 'a wo
 
 subsection  \<open> CALL \<close>
 
-definition push_frame :: "reg_map \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow> u64 \<Rightarrow>
+definition push_frame :: "vm_config \<Rightarrow> reg_map \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow> u64 \<Rightarrow>
     (reg_map \<times> stack_state) option" where
-"push_frame rs ss v pc = (
+"push_frame cfg rs ss v pc = (
   let fp = rs BR10;
       frame = \<lparr>caller_saved_registers = [rs BR6, rs BR7, rs BR8, rs BR9],
                frame_pointer = fp, target_pc = pc + 1\<rparr>;
       depth = call_depth ss in
-  if depth + 1 \<ge> max_call_depth then None else
-    Some ((if manual_stack_frame_bump v then rs else (rs#BR10 <-- (fp + stack_frame_size))),
+  if Suc (unat depth) \<ge> depth_limit cfg then None else
+    Some ((if manual_stack_frame_bump v then rs else (rs#BR10 <-- (fp + of_nat (frame_size cfg)))),
           ss\<lparr>call_depth := depth + 1,
              call_frames := (call_frames ss)[unat depth := frame]\<rparr>)
 )"
@@ -432,7 +401,7 @@ definition eval_call_reg :: "bpf_ireg \<Rightarrow> imm_ty \<Rightarrow> reg_map
     else Some ((rs r - program_vm_addr) div of_nat INSN_SIZE)
 )"
 
-type_synonym syscall_map = "(func_key, reg_map \<Rightarrow> mem \<Rightarrow> (u64 \<times> mem) option) map"
+
 
 definition eval_call_imm :: "u64 \<Rightarrow> src_ty \<Rightarrow> imm_ty \<Rightarrow> SBPFV \<Rightarrow> func_map \<Rightarrow> u64 option" where
 "eval_call_imm pc src imm v fm = (
@@ -463,144 +432,111 @@ definition eval_exit :: "reg_map \<Rightarrow> stack_state \<Rightarrow> (u64 \<
 
 subsection  \<open> step \<close>
 
-fun step :: "nat \<Rightarrow> u64 \<Rightarrow> bpf_instruction \<Rightarrow> reg_map \<Rightarrow> mem \<Rightarrow> stack_state \<Rightarrow> SBPFV \<Rightarrow>
-  func_map \<Rightarrow> syscall_map \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> u64 \<Rightarrow> bpf_state" where
-"step prog_len pc ins rs m ss sv fm syscalls program_vm_addr cur_cu remain_cu = (
-  let is_v2 = (sv = V2) in
+definition fail :: "ebpf_error \<Rightarrow> machine_state \<Rightarrow> bpf_state" where
+"fail e s = BPF_Error e (s\<lparr>runtime := settle (runtime s)\<rparr>)"
+
+definition next_state :: "machine_state \<Rightarrow> u64 \<Rightarrow> reg_map \<Rightarrow> bpf_state" where
+"next_state s pc rs = BPF_OK (s\<lparr>machine_pc := pc, machine_regs := rs\<rparr>)"
+
+definition enter_function :: "vm_environment \<Rightarrow> machine_state \<Rightarrow> u64 \<Rightarrow> bpf_state" where
+"enter_function env s npc = (
+  let m = memory (runtime s)
+  in if (unat npc + 1) * INSN_SIZE > length (text_section (executable env))
+     then fail CallOutsideTextSegment s
+     else case push_frame (config m) (machine_regs s) (machine_stack s) (mapping_version m) (machine_pc s) of
+       None \<Rightarrow> fail CallDepthExceeded s
+     | Some (rs,ss) \<Rightarrow> BPF_OK (s\<lparr>machine_pc := npc, machine_regs := rs, machine_stack := ss\<rparr>))"
+
+definition call_imm :: "vm_environment \<Rightarrow> machine_state \<Rightarrow> src_ty \<Rightarrow> imm_ty \<Rightarrow> bpf_state" where
+"call_imm env s src imm = (
+  let v = mapping_version (memory (runtime s)); pc = machine_pc s; rs = machine_regs s;
+      callback = (if static_syscalls v \<and> src \<noteq> BR0 then None else syscalls env (ucast imm));
+      target = (case eval_call_imm pc src imm v (function_registry env) of
+        Some p \<Rightarrow> if static_syscalls v \<and> (unat p + 1) * INSN_SIZE > length (text_section (executable env))
+                  then None else Some p | None \<Rightarrow> None)
+  in case callback of
+     None \<Rightarrow> (case target of None \<Rightarrow> fail UnsupportedInstruction s
+             | Some npc \<Rightarrow> enter_function env s npc)
+   | Some f \<Rightarrow> (let (res,t) = f (on_violation env) rs (settle (runtime s));
+                    s' = s\<lparr>runtime := resume_meter t\<rparr>
+               in case res of Err e \<Rightarrow> fail e s' | Ok ret \<Rightarrow>
+                 (let regs = rs(BR0 := ret)
+                  in case target of None \<Rightarrow> next_state s' (pc+1) regs
+                   | Some npc \<Rightarrow> enter_function env (s'\<lparr>machine_regs := regs\<rparr>) npc)))"
+
+definition finish_alu :: "machine_state \<Rightarrow> ebpf_error \<Rightarrow> reg_map option2 \<Rightarrow> bpf_state" where
+"finish_alu s e r = (case r of NOK \<Rightarrow> BPF_Err | OKN \<Rightarrow> fail e s
+  | OKS rs \<Rightarrow> next_state s (machine_pc s + 1) rs)"
+
+definition step :: "vm_environment \<Rightarrow> machine_state \<Rightarrow> bpf_instruction \<Rightarrow> bpf_state" where
+"step env st ins = (
+  let t = runtime st; pc = machine_pc st; rs = machine_regs st; ss = machine_stack st;
+      sv = mapping_version (memory t); is_v2 = (sv = V2);
+      t' = t\<lparr>pending_cu := pending_cu t + 1\<rparr>; s = st\<lparr>runtime := t'\<rparr>;
+      h = on_violation env; alu = finish_alu s; next = next_state s (pc + 1)
+  in if pending_cu t \<ge> meter_limit t then fail ExceededMaxInstructions st else
   case ins of
-  BPF_ALU bop d sop \<Rightarrow> (
-    case eval_alu32 bop d sop rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_ALU64 bop d sop \<Rightarrow> (
-    case eval_alu64 bop d sop rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_ADD_STK i \<Rightarrow>
-    (if manual_stack_frame_bump sv then
-       BPF_OK (pc+1) (rs#BR10 <-- (rs BR10 + scast i)) m ss sv fm (cur_cu+1) remain_cu
-     else BPF_EFlag) |
-  BPF_LE dst imm \<Rightarrow> (
-    case eval_le dst imm rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_BE dst imm \<Rightarrow> (
-    case eval_be dst imm rs of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_NEG32_REG dst \<Rightarrow> (
-    case eval_neg32 dst rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_NEG64_REG dst \<Rightarrow> (
-    case eval_neg64 dst rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) | 
-  BPF_LDX chk dst sop off \<Rightarrow> (
-    case eval_load chk dst sop off rs m of
-    None \<Rightarrow> BPF_EFlag |
-    Some rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_ST chk dst sop off \<Rightarrow> (
-    case eval_store chk dst sop off rs m of
-    None \<Rightarrow> BPF_EFlag |
-    Some m' \<Rightarrow> BPF_OK (pc+1) rs m' ss sv fm (cur_cu+1) remain_cu) |
-  BPF_LD_IMM dst imm1 imm2  \<Rightarrow> (
-    if is_v2 then BPF_EFlag else
-    let rs' = eval_load_imm dst imm1 imm2 rs in
-      BPF_OK (pc+2) rs' m ss sv fm (cur_cu+1) remain_cu) |
-  BPF_PQR pop dst sop \<Rightarrow> (
-    case eval_pqr32 pop dst sop rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_PQR64 pop dst sop \<Rightarrow> (
-    case eval_pqr64 pop dst sop rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_PQR2 pop dst sop \<Rightarrow> (
-    case eval_pqr64_2 pop dst sop rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu ) |
-  BPF_HOR64_IMM dst imm \<Rightarrow> (
-    case eval_hor64 dst imm rs is_v2 of
-    NOK \<Rightarrow> BPF_Err |
-    OKN \<Rightarrow> BPF_EFlag |
-    OKS rs' \<Rightarrow> BPF_OK (pc+1) rs' m ss sv fm (cur_cu+1) remain_cu) |
-
-  BPF_JA off  \<Rightarrow>
-    BPF_OK (pc + scast off + 1) rs m ss sv fm (cur_cu+1) remain_cu |
-
+  BPF_ALU bop d sop \<Rightarrow> alu DivideByZero (eval_alu32 bop d sop rs is_v2) |
+  BPF_ALU64 bop d sop \<Rightarrow> alu DivideByZero (eval_alu64 bop d sop rs is_v2) |
+  BPF_ADD_STK i \<Rightarrow> (if manual_stack_frame_bump sv then next (rs(BR10 := rs BR10 + scast i))
+                    else fail UnsupportedInstruction s) |
+  BPF_LE d i \<Rightarrow> alu InvalidInstruction (eval_le d i rs is_v2) |
+  BPF_BE d i \<Rightarrow> alu InvalidInstruction (eval_be d i rs) |
+  BPF_NEG32_REG d \<Rightarrow> alu UnsupportedInstruction (eval_neg32 d rs is_v2) |
+  BPF_NEG64_REG d \<Rightarrow> alu UnsupportedInstruction (eval_neg64 d rs is_v2) |
+  BPF_LDX chk d src off \<Rightarrow> (case eval_load h chk d src off rs t' of
+      (Err e,u) \<Rightarrow> fail e (s\<lparr>runtime := u\<rparr>)
+    | (Ok regs,u) \<Rightarrow> next_state (s\<lparr>runtime := u\<rparr>) (pc+1) regs) |
+  BPF_ST chk d sop off \<Rightarrow> (case eval_store h chk d sop off rs t' of
+      (Err e,u) \<Rightarrow> fail e (s\<lparr>runtime := u\<rparr>)
+    | (Ok _,u) \<Rightarrow> next_state (s\<lparr>runtime := u\<rparr>) (pc+1) rs) |
+  BPF_LD_IMM d lo hi \<Rightarrow> (if is_v2 then fail UnsupportedInstruction s
+                          else next_state s (pc+2) (eval_load_imm d lo hi rs)) |
+  BPF_PQR pop d sop \<Rightarrow> alu (if eval_snd_op_u32 sop rs = 0 then DivideByZero else DivideOverflow)
+                         (eval_pqr32 pop d sop rs is_v2) |
+  BPF_PQR64 pop d sop \<Rightarrow> alu (if eval_snd_op_u64 sop rs = 0 then DivideByZero else DivideOverflow)
+                           (eval_pqr64 pop d sop rs is_v2) |
+  BPF_PQR2 pop d sop \<Rightarrow> alu UnsupportedInstruction (eval_pqr64_2 pop d sop rs is_v2) |
+  BPF_HOR64_IMM d i \<Rightarrow> alu UnsupportedInstruction (eval_hor64 d i rs is_v2) |
+  BPF_JA off \<Rightarrow> next_state s (pc + scast off + 1) rs |
   BPF_JUMP cond dst sop off \<Rightarrow>
-    BPF_OK (pc + 1 + (if eval_jmp cond (rs dst) (eval_snd_op_u64 sop rs)
-                     then scast off else 0)) rs m ss sv fm (cur_cu+1) remain_cu |
+    next_state s (pc + 1 + (if eval_jmp cond (rs dst) (eval_snd_op_u64 sop rs)
+                              then scast off else 0)) rs |
   BPF_JUMP32 cond dst sop off \<Rightarrow>
     (if enable_jmp32 sv then
-       BPF_OK (pc + 1 + (if eval_jmp cond (ucast (rs dst)) (eval_snd_op_u32 sop rs)
-                        then scast off else 0)) rs m ss sv fm (cur_cu+1) remain_cu
-     else BPF_EFlag) |
-  BPF_CALL_IMM src imm \<Rightarrow> (
-    let callback = (if static_syscalls sv \<and> src \<noteq> BR0 then None else syscalls (ucast imm));
-        target = eval_call_imm pc src imm sv fm;
-        result = (case callback of None \<Rightarrow> Some (rs BR0, m) | Some f \<Rightarrow> f rs m) in
-    case result of None \<Rightarrow> BPF_EFlag | Some (ret, m') \<Rightarrow> (
-      let rs' = (rs#BR0 <-- ret) in
-      case target of
-        None \<Rightarrow> (case callback of None \<Rightarrow> BPF_EFlag | Some _ \<Rightarrow> BPF_OK (pc+1) rs' m' ss sv fm (cur_cu+1) remain_cu) |
-        Some npc \<Rightarrow> if (unat npc + 1) * INSN_SIZE > prog_len then BPF_EFlag else (case push_frame rs' ss sv pc of
-          None \<Rightarrow> BPF_EFlag |
-          Some (regs, stk) \<Rightarrow> BPF_OK npc regs m' stk sv fm (cur_cu+1) remain_cu))) |
+       next_state s (pc + 1 + (if eval_jmp cond (ucast (rs dst)) (eval_snd_op_u32 sop rs)
+                                then scast off else 0)) rs
+     else fail UnsupportedInstruction s) |
+  BPF_CALL_IMM src imm \<Rightarrow> call_imm env s src imm |
   BPF_CALL_REG reg imm \<Rightarrow> (
-    case eval_call_reg reg imm rs sv program_vm_addr of
-    None \<Rightarrow> BPF_EFlag |
-    Some npc \<Rightarrow> if (unat npc + 1) * INSN_SIZE > prog_len then BPF_EFlag else (case push_frame rs ss sv pc of
-      None \<Rightarrow> BPF_EFlag |
-      Some (regs, stk) \<Rightarrow> BPF_OK npc regs m stk sv fm (cur_cu+1) remain_cu)) |
-  BPF_EXIT \<Rightarrow> (
-    if call_depth ss = 0 then
-      if cur_cu >  remain_cu then
-        BPF_EFlag
-      else
-        BPF_Success (rs BR0)
-    else (
-      let (pc', rs', ss') = eval_exit rs ss in
-        BPF_OK pc' rs' m ss' sv fm (cur_cu+1) remain_cu)) 
+    case eval_call_reg reg imm rs sv (text_section_vaddr (executable env)) of
+      None \<Rightarrow> fail CallOutsideTextSegment s
+    | Some npc \<Rightarrow> enter_function env s npc) |
+  BPF_EXIT \<Rightarrow> (if call_depth ss = 0 then BPF_Success (rs BR0) (s\<lparr>runtime := settle t'\<rparr>)
+    else (let (pc',rs',ss') = eval_exit rs ss
+          in next_state (s\<lparr>machine_stack := ss'\<rparr>) pc' rs'))
 )"
 
-fun bpf_interp :: "nat \<Rightarrow> bpf_bin \<Rightarrow> bpf_state \<Rightarrow> syscall_map \<Rightarrow> u64 \<Rightarrow> bpf_state" where
-"bpf_interp 0 _ _ _ _ = BPF_EFlag" | 
-"bpf_interp (Suc n) prog st syscalls program_vm_addr = (
-  case st of
-  BPF_EFlag \<Rightarrow> BPF_EFlag |
-  BPF_Err \<Rightarrow> BPF_Err |
-  BPF_Success v \<Rightarrow> BPF_Success v |
-  BPF_OK pc rs m ss sv fm cur_cu remain_cu \<Rightarrow> (
-    if INSN_SIZE*unat pc < length prog then
-      if cur_cu \<ge> remain_cu then
-        BPF_EFlag
-      else
-        case bpf_find_instr sv (unat pc) prog of
-        None \<Rightarrow> BPF_EFlag |
-        Some ins \<Rightarrow>
-          let st1 = step (length prog) pc ins rs m ss sv fm syscalls program_vm_addr cur_cu remain_cu in
-          bpf_interp n prog st1
-            syscalls program_vm_addr
-    else BPF_EFlag))"
+definition fetch_step :: "vm_environment \<Rightarrow> machine_state \<Rightarrow> bpf_state" where
+"fetch_step env s = (
+  let t = runtime s; v = mapping_version (memory t); prog = text_section (executable env);
+      pc = unat (machine_pc s)
+  in if pending_cu t \<ge> meter_limit t then fail ExceededMaxInstructions s
+     else case bpf_find_instr v pc prog of
+       Some i \<Rightarrow> step env s i
+     | None \<Rightarrow> fail (if pc * INSN_SIZE \<ge> length prog then ExecutionOverrun else UnsupportedInstruction)
+                    (s\<lparr>runtime := t\<lparr>pending_cu := pending_cu t + 1\<rparr>\<rparr>))"
+
+fun bpf_interp :: "nat \<Rightarrow> vm_environment \<Rightarrow> bpf_state \<Rightarrow> bpf_state" where
+"bpf_interp 0 env st = (case st of BPF_OK s \<Rightarrow> fail ExceededMaxInstructions s | _ \<Rightarrow> st)" |
+"bpf_interp (Suc n) env st = (case st of
+   BPF_OK s \<Rightarrow> bpf_interp n env (fetch_step env s) | _ \<Rightarrow> st)"
 
 definition int_to_u8_list :: "int list \<Rightarrow> u8 list" where
 "int_to_u8_list lp = (map (\<lambda>i. of_int i) lp)"
 
 
-(**r the initial state of R1 should be MM_INPUT_START, so here should be (MM_INPUT_START + i), we set MM_INPUT_START = 0 in this model *)
-definition u8_list_to_mem :: "u8 list \<Rightarrow> mem" where
-"u8_list_to_mem l = (\<lambda> i. if (unat i) < length(l) then Some (l!((unat i))) else None)"
+
 
 definition intlist_to_reg_map :: "int list \<Rightarrow> reg_map" where
 " intlist_to_reg_map l = ( \<lambda> r.
@@ -621,22 +557,26 @@ definition sbpf_version :: "int \<Rightarrow> SBPFV option" where
 "sbpf_version n = (if n = 0 then Some V0 else if n = 1 then Some V1
   else if n = 2 then Some V2 else if n = 3 then Some V3 else if n = 4 then Some V4 else None)"
 
+definition test_start :: "SBPFV \<Rightarrow> bpf_bin \<Rightarrow> reg_map \<Rightarrow> u8 list \<Rightarrow> u64 \<Rightarrow>
+    (vm_environment \<times> bpf_state) option" where
+"test_start v prog rs input budget = (
+  let exe = raw_layout v MM_BYTECODE_START prog;
+      env = \<lparr>executable = exe, function_registry = Map.empty, syscalls = Map.empty,
+             on_violation = default_handler\<rparr>;
+      bs = RBT.insert 3 (data_block input) RBT.empty
+  in case create_memory_mapping default_config v exe (zero_block 0)
+            [new_region MM_INPUT_START 3 0 (length input) True] bs of
+       Err _ \<Rightarrow> None | Ok m \<Rightarrow> Some (env,init_bpf_state env rs m budget))"
+
 definition bpf_interp_test ::
   "int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> bool \<Rightarrow> bool" where
 "bpf_interp_test lp lm lc v fuel res is_ok = (
   case sbpf_version v of None \<Rightarrow> False | Some sv \<Rightarrow>
-  let st1 = bpf_interp (nat (fuel+1)) (int_to_u8_list lp)
-    (init_bpf_state init_reg_map (u8_list_to_mem (int_to_u8_list lm) )
-      (of_int fuel) sv) Map.empty 0x100000000 in
-    if is_ok then (
-      case st1 of
-      BPF_Success v \<Rightarrow> v = of_int res |
-      _ \<Rightarrow> False )
-    else (
-      case st1 of
-      BPF_EFlag \<Rightarrow> True |
-      _ \<Rightarrow> False)
-)"
+  (case test_start sv (int_to_u8_list lp) (init_reg_map(BR1 := MM_INPUT_START))
+          (int_to_u8_list lm) (of_int fuel) of None \<Rightarrow> False
+   | Some (env,st) \<Rightarrow> (case bpf_interp (nat fuel) env st of
+       BPF_Success x _ \<Rightarrow> is_ok \<and> x = of_int res | BPF_Error _ _ \<Rightarrow> \<not> is_ok | _ \<Rightarrow> False)))"
+
 definition int_to_bpf_ireg :: "int \<Rightarrow> bpf_ireg" where
 "int_to_bpf_ireg i = (
   case u4_to_bpf_ireg (of_int i) of
@@ -644,45 +584,18 @@ definition int_to_bpf_ireg :: "int \<Rightarrow> bpf_ireg" where
   Some v \<Rightarrow> v
 )"
 
-(*
-definition u8_list_to_mem_plus :: "u8 list \<Rightarrow> mem" where
-"u8_list_to_mem_plus l = (\<lambda> i.
-  if (unat i) < 0x400000000 then
-    None
-  else if (unat i) - 0x400000000 < length(l) then
-    Some (l!(unat i))
-  else
-    None)" *)
-
 definition step_test ::
   "int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int list \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> int \<Rightarrow> bool" where
 "step_test lp lr lm lc v fuel ipc i res = (
   case sbpf_version v of None \<Rightarrow> False | Some sv \<Rightarrow>
-  let prog  = int_to_u8_list lp in
-  let rs    = ((intlist_to_reg_map lr)#BR10 <-- (initial_frame_pointer sv)) in
-  let m     = u8_list_to_mem (int_to_u8_list lm) in
-  let stk   = init_stack_state in
-  let fm    = init_func_map in (
-    case bpf_find_instr sv 0 prog of
-    None \<Rightarrow> False |
-    Some ins0 \<Rightarrow> 
-      let st1 = step (length prog) 0 ins0 rs m stk sv fm Map.empty 0x100000000 0 3 in
-        if prog!(0) = 0x18 \<or> length lp = 8 then ( \<comment> \<open> for ALU,branch, memory load \<close>
-          case st1 of
-          BPF_OK pc1 rs1 _ _ _ _ _ _ \<Rightarrow> (pc1 = of_int ipc) \<and> (rs1 (int_to_bpf_ireg i) = of_int res) |
-          _ \<Rightarrow> False )
-        else if length lp = 16 then ( \<comment> \<open> for memory store \<close>
-          case st1 of
-          BPF_OK pc1 rs1 m1 ss1 sv1 fm1 cur_cu1 remain_cu1 \<Rightarrow> (
-            case bpf_find_instr sv1 1 prog of
-            None \<Rightarrow> False |
-            Some ins1 \<Rightarrow> (
-              case step (length prog) pc1 ins1 rs1 m1 ss1 sv1 fm1 Map.empty 0x100000000 1 2 of
-              BPF_OK pc2 rs2 _ _ _ _ _ _ \<Rightarrow> (pc2 = of_int ipc) \<and> (rs2 (int_to_bpf_ireg i) = of_int res) |
-              _ \<Rightarrow> False ) ) |
-          _ \<Rightarrow> False )
-        else False )
-)"
+   (case test_start sv (int_to_u8_list lp) (intlist_to_reg_map lr)
+           (int_to_u8_list lm) (of_int fuel) of
+      Some (env,BPF_OK s) \<Rightarrow> (case fetch_step env s of BPF_OK s' \<Rightarrow>
+        (case (if length lp = 16 \<and> hd lp \<noteq> 0x18 then fetch_step env s' else BPF_OK s') of
+           BPF_OK t \<Rightarrow> machine_pc t = of_int ipc \<and> machine_regs t (int_to_bpf_ireg i) = of_int res
+         | _ \<Rightarrow> False)
+        | _ \<Rightarrow> False)
+    | _ \<Rightarrow> False))"
 
 (*
 definition step_test1 ::

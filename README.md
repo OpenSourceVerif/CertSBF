@@ -87,17 +87,20 @@ opam install ocamlfind yojson zarith
 Run from the repository root with Isabelle, AFP Word_Lib, Rust and the OCaml environment above on PATH.
 
 ```sh
-make semantics-test                    # pinned Rust revision, both suites
+make semantics-test                    # pinned Rust revision, all three suites
 make sbpf-update                       # fetch anza-xyz/sbpf main locally
 make semantics-test                    # compare against that checkout
 make micro-test num=1000 seed=42       # add 1000 reproducible random cases
 make macro-test                        # program-level cases only
+make memory-test num=100 seed=42      # fixed cases plus 100 random cases per version
 ```
 
 The first run initializes the [fork](https://github.com/shenghaoyuan/sbpf) as `origin` and exports the current Isabelle model to `tests/semantics/target/model.ml`. The Rust driver uses the submodule working tree, including local edits. Use `make sbpf-update remote=origin` to select the fork's main branch. On a clean submodule, `git submodule update --init -- tests/sbpf` restores the pinned revision.
 
 - `make micro-test` checks all 256 opcode bytes for each version against Rust's `RequisiteVerifier`. For accepted programs it checks decoding, assembly round trips, registers R0–R10 and PC at every step, and the final interpreter result. Stores are followed by a load.
-- `make macro-test` uses the Rust assembler, upstream packet fixtures, a loop and a registered syscall. The comparison uses the interpreter and mapped input bytes. It does not check JIT execution, memory protection or specific error codes.
+- `make macro-test` uses the Rust assembler, upstream packet fixtures, a loop and a registered syscall.
+- `make memory-test` checks the four access widths, read-only data, stack, heap, input slices, aliasing, invalid layouts, access violations, handler retries, copy-on-write and a memory-writing syscall.
+- Each suite checks both single steps and whole-program execution against Rust's interpreter. The comparison includes terminal error details, CU consumption, handler calls, input bytes and the observed regions. Memory cases also compare the affected heap, stack and redirected buffers. JIT execution is outside these suites.
 - `make generator num=1000 seed=42` saves a batch in `tests/semantics/target/micro.jsonl` for replay with `make micro-test`. A rebuilt Rust driver regenerates the batch.
 - `make legacy-micro-test` and `make legacy-macro-test` retain the paper's OCaml snapshots and solana_rbpf 0.8.2 fixtures.
 

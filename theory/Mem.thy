@@ -1,4 +1,4 @@
-section \<open> Axiom Memory model \<close>
+section \<open> Little-endian byte memory \<close>
 
 theory Mem
 imports
@@ -143,11 +143,6 @@ definition storev :: "memory_chunk \<Rightarrow> mem \<Rightarrow> addr_type \<R
     _ \<Rightarrow> None)
 )"
 
- (*
-axiomatization
-  loadv   :: "memory_chunk \<Rightarrow> mem \<Rightarrow> addr_type \<Rightarrow> val option" and
-  storev  :: "memory_chunk \<Rightarrow> mem \<Rightarrow> addr_type \<Rightarrow> val \<Rightarrow> mem option"  *)
-
 definition vlong_of_memory_chunk :: "memory_chunk \<Rightarrow> val" where
 "vlong_of_memory_chunk chunk = (
   case chunk of
@@ -157,6 +152,21 @@ definition vlong_of_memory_chunk :: "memory_chunk \<Rightarrow> val" where
   M64 \<Rightarrow> Vlong 64
 )"
 
-axiomatization where store_load_consistency: "storev M32 m place v = Some m' \<Longrightarrow>  loadv M32 m' place = Some v "
+lemma mask8: "bit (255::int) n = (n < 8)"
+proof -
+  have "(255::int) = mask 8" by (simp add: mask_eq_exp_minus_1)
+  then show ?thesis by (simp only: bit_mask_iff; simp)
+qed
 
+lemma byte_bound: "0 < z \<Longrightarrow> ((n::nat) - k < z) = (n < k + z)" by arith
+
+lemma store_load_consistency:
+  "storev chunk m addr v = Some m' \<Longrightarrow> loadv chunk m' addr = Some v"
+  apply (cases chunk; cases v; simp add: storev_def Let_def;
+    hypsubst_thin; simp add: loadv_def option_val_of_u64_def
+    memory_chunk_value_of_u64_def option_u64_of_u8_1_def option_u64_of_u8_2_def
+    option_u64_of_u8_4_def option_u64_of_u8_8_def u8_list_of_u16_def
+    u8_list_of_u32_def u8_list_of_u64_def)
+  apply (rule bit_word_eqI; simp add: bit_simps bit_ucast_iff mask8 byte_bound cong: conj_cong; arith)+
+  done
 end

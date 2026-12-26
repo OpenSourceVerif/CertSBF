@@ -17,36 +17,61 @@ let check json =
   if accepted v prog <> valid then failwith "verifier disagreement";
   if not valid then 0 else begin
     if not (check_encoding v prog) then failwith "decode or assembly disagreement";
-    let functions = field "functions" |> to_list |> List.map (fun entry ->
-      match integers entry with
-      | [key; pc] -> key, pc
-      | _ -> failwith "invalid function registry") in
-    let base = number "base" and key = number "gather" and fuel = number "budget" in
-    let start = initial v fuel (number "r0") (number "r2") (integers (field "input")) functions in
+    let optional key = match field key with `Null -> Z.zero | n -> integer n in
+    let functions = (match field "functions" with `Null -> [] | l -> to_list l)
+      |> List.map (fun entry -> match integers entry with
+        | [key; pc] -> key, pc
+        | _ -> failwith "invalid function registry") in
+    let regions = to_list (field "regions") |> List.map (fun view ->
+      match to_list view with
+      | [a; off; n; w] -> integer a, (integer off, (integer n, to_bool w))
+      | _ -> failwith "invalid region") in
+    let fuel = optional "budget" in
+    let err, init = initial v prog (optional "base") fuel (optional "r0") (optional "r2")
+      (integers (field "input")) regions (number "heap") (number "handler") (number "cost")
+      functions (optional "gather") (optional "frob") in
+    let compare_numbers label expected actual =
+      let show xs = String.concat "," (List.map Z.to_string xs) in
+      if not (List.equal Z.equal expected actual) then
+        failwith (Printf.sprintf "%s Rust=[%s] model=[%s]" label (show expected) (show actual)) in
+    compare_numbers "initialization"
+      (match field "init_error" with `Null -> [] | e -> integers e) err;
+    match init with None -> 0 | Some (env, start) ->
     let trace = to_list (field "trace") in
     let state = ref start in
     List.iteri (fun step regs ->
       let expected = integers regs and actual = snapshot !state in
       if List.length expected <> 12 then failwith "invalid Rust trace";
-      if List.length actual <> 12 then failwith (Printf.sprintf "early stop at step %d" step);
-      List.iteri (fun r x ->
-        let y = List.nth actual r in
-        if not (Z.equal x y) then
-          failwith (Printf.sprintf "step %d r%d (r11 = pc) Rust=%s model=%s"
-                      step r (Z.to_string x) (Z.to_string y))) expected;
-      state := advance prog base key !state
+      compare_numbers (Printf.sprintf "step %d (r0..r10, pc)" step) expected actual;
+      state := advance env !state
     ) trace;
+    (* Meter exhaustion and a PC overrun are detected before tracing. *)
+    if snapshot !state <> [] then state := advance env !state;
     let expected = match field "error" with
-      | `Null -> number "result"
-      | _ -> Z.minus_one in
+      | `Null -> [Z.zero; number "result"]
+      | e -> integers e in
     let compare_result label st =
       match outcome st with
-      | Some n when Z.equal n expected -> ()
-      | Some n -> failwith (Printf.sprintf "%s Rust=%s model=%s" label
-                              (Z.to_string expected) (Z.to_string n))
-      | None -> failwith (label ^ " did not terminate normally") in
+      | None -> failwith (label ^ " did not terminate normally")
+      | Some (result, runtime) ->
+          compare_numbers label expected result;
+          let remaining, calls = counters runtime in
+          compare_numbers (label ^ " CU / handler calls")
+            [number "cu"; number "calls"] [Z.sub fuel remaining; calls];
+          let block id off data =
+            let xs = integers data in
+            compare_numbers (Printf.sprintf "%s block %d" label id) xs
+              (inspect_block runtime (Z.of_int id) off (Z.of_int (List.length xs))) in
+          block 3 Z.zero (field "after");
+          (match field "copy" with `Null -> () | xs -> block 4 Z.zero xs);
+          (match field "heap_after" with `Null -> () | xs -> block 2 Z.zero xs);
+          (match field "stack" with `Null -> () | x ->
+            block 1 (integer (index 0 x)) (index 1 x));
+          let views = to_list (field "views") |> List.map (fun x ->
+            integer (index 0 x), (integer (index 1 x), to_bool (index 2 x))) in
+          if inspect_views runtime <> views then failwith (label ^ " region disagreement") in
     compare_result "step" !state;
-    compare_result "bpf_interp" (execute prog base key fuel start);
+    compare_result "bpf_interp" (execute env fuel start);
     List.length trace
   end
 
