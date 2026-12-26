@@ -1,6 +1,6 @@
 .open:
 
-.PHONY: open sbpf-init sbpf-update generator micro-test macro-test semantics-test code clean
+.PHONY: open sbpf-init sbpf-update generator micro-test macro-test memory-test semantics-test code clean
 .PHONY: legacy-micro-test legacy-macro-test FORCE
 
 SEM = tests/semantics
@@ -32,7 +32,8 @@ $(REFERENCE): FORCE | sbpf-init
 
 $(BUILD)/model.ocaml: ROOT $(SEM)/Validation.thy $(wildcard theory/rBPF*.thy) \
 	$(addprefix theory/,Interpreter.thy verifier.thy Assembler.thy Disassembler.thy ebpf.thy \
-	vm.thy vm_state.thy rustCommType.thy Mem.thy Val.thy)
+	vm.thy vm_state.thy rustCommType.thy Mem.thy Val.thy \
+	MemoryRegion.thy MemoryMapping.thy MemoryAccess.thy MemoryProof.thy)
 	isabelle build -e -d . CertSBF_Validation
 
 $(BUILD)/check: $(BUILD)/model.ocaml $(SEM)/check.ml
@@ -55,7 +56,11 @@ macro-test: $(REFERENCE) $(BUILD)/check
 	$(REFERENCE) macro > $(BUILD)/macro.jsonl
 	$(BUILD)/check < $(BUILD)/macro.jsonl
 
-semantics-test: micro-test macro-test
+memory-test: $(REFERENCE) $(BUILD)/check
+	$(REFERENCE) memory $(num) $(seed) > $(BUILD)/memory.jsonl
+	$(BUILD)/check < $(BUILD)/memory.jsonl
+
+semantics-test: micro-test macro-test memory-test
 
 legacy-micro-test:
 	@cd ./tests/exec_semantics && \

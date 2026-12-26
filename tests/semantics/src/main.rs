@@ -1,21 +1,24 @@
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 use solana_sbpf::{
+    aligned_memory::AlignedMemory,
     assembler::assemble,
-    create_vm,
     disassembler::disassemble_instruction,
     ebpf::*,
     elf::Executable,
     error::ProgramResult,
     memory_region::MemoryRegion,
     program::{BuiltinProgram, FunctionRegistry, SBPFVersion},
-    test_syscalls::SyscallGatherBytes,
+    test_syscalls::{SyscallGatherBytes, SyscallMemFrob},
     test_utils::*,
     verifier::RequisiteVerifier,
-    vm::{CallFrame, Config, ExecutionMode},
+    vm::{CallFrame, Config, EbpfVm, ExecutionMode},
 };
 use std::{env, sync::Arc};
 
+mod memory;
+
+const FROB: &str = "bpf_mem_frob";
 const BUDGET: u64 = 256;
 const GATHER: &str = "bpf_gather_bytes";
 type Loader = Arc<BuiltinProgram<TestContextObject>>;
@@ -28,24 +31,55 @@ fn loader(v: SBPFVersion) -> Loader {
     loader
         .register_definition::<SyscallGatherBytes>(GATHER)
         .unwrap();
+    loader.register_definition::<SyscallMemFrob>(FROB).unwrap();
     Arc::new(loader)
 }
 
 // Emit the reference trace before each instruction, including the final EXIT.
 fn emit(exe: &Executable<TestContextObject>, name: &str, input: &[u8], r0: u64, r2: u64) -> bool {
+    emit_with_memory(exe, name, input, r0, r2, memory::Layout::input(input.len()))
+}
+
+fn emit_with_memory(
+    exe: &Executable<TestContextObject>,
+    name: &str,
+    input: &[u8],
+    r0: u64,
+    r2: u64,
+    layout: memory::Layout,
+) -> bool {
     let v = exe.get_sbpf_version();
     let (base, program) = exe.get_text_bytes();
     let valid = exe.verify::<RequisiteVerifier>().is_ok();
     let mut case = json!({"name": name, "version": v as u8, "program": program, "valid": valid});
     if valid {
         let mut data = input.to_vec();
-        let mut ctx = TestContextObject::new(BUDGET);
-        let regions = vec![MemoryRegion::new(&raw mut *data, MM_INPUT_START)];
-        create_vm!(vm, exe, &mut ctx, stack, heap, regions);
+        let mut copy = vec![0xa5; input.len()];
+        let mut stack = AlignedMemory::zero_filled(exe.get_config().stack_size());
+        let mut heap = AlignedMemory::zero_filled(layout.heap);
+        let mut ctx = TestContextObject::new(layout.budget);
+        case["input"] = json!(input);
+        case["regions"] = json!(layout.regions);
+        case["heap"] = json!(layout.heap);
+        case["handler"] = json!(layout.handler);
+        case["cost"] = json!(layout.cost);
+        let backing = solana_sbpf::memory_region::HostMemoryObject::host(&raw mut *data);
+        let regions = layout.views(backing);
+        ctx.memory_mapping = match create_memory_mapping(exe, &mut stack, &mut heap, regions) {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                case["init_error"] = memory::error(e);
+                println!("{case}");
+                return valid;
+            }
+        };
+        let calls = layout.install(&mut ctx, backing, &mut copy);
+        let mut vm = EbpfVm::new(exe.get_loader().clone(), v, &mut ctx, stack.len());
+        vm.registers[1] = MM_INPUT_START;
         vm.registers[0] = r0;
         vm.registers[2] = r2;
         let mut frames = vec![CallFrame::default(); exe.get_config().max_call_depth];
-        let (_, result) = vm.execute_program(exe, &mut ExecutionMode::Interpreted, &mut frames);
+        let (cu, result) = vm.execute_program(exe, &mut ExecutionMode::Interpreted, &mut frames);
         let mut functions: Vec<_> = exe
             .get_function_registry()
             .iter()
@@ -55,14 +89,38 @@ fn emit(exe: &Executable<TestContextObject>, name: &str, input: &[u8], r0: u64, 
         case["functions"] = json!(functions);
         case["gather"] = json!(hash_symbol_name(GATHER.as_bytes()));
         case["base"] = json!(base);
-        case["budget"] = json!(BUDGET);
-        case["input"] = json!(input);
+        case["frob"] = json!(hash_symbol_name(FROB.as_bytes()));
+        case["budget"] = json!(layout.budget);
+        case["cu"] = json!(cu);
         case["r0"] = json!(r0);
         case["r2"] = json!(r2);
         case["trace"] = json!(vm.register_trace);
+        case["calls"] = json!(calls.get());
+        case["views"] = json!(ctx
+            .memory_mapping
+            .get_regions()
+            .iter()
+            .filter(|r| r.vm_addr_range().start >= MM_INPUT_START && !r.is_empty())
+            .map(|r| (
+                r.vm_addr_range().start,
+                r.len(),
+                r.host_buffer().is_mutable()
+            ))
+            .collect::<Vec<_>>());
+        drop(ctx);
+        case["after"] = json!(data);
+        if layout.handler == 3 || layout.handler == 4 {
+            case["copy"] = json!(copy);
+        }
+        if layout.heap > 0 {
+            case["heap_after"] = json!(heap.as_slice());
+        }
+        if let Some(off) = layout.stack {
+            case["stack"] = json!([off, &stack.as_slice()[off..off + 8]]);
+        }
         match result {
             ProgramResult::Ok(value) => case["result"] = json!(value),
-            ProgramResult::Err(e) => case["error"] = json!(format!("{e:?}")),
+            ProgramResult::Err(e) => case["error"] = memory::error(e),
         }
     }
     println!("{case}");
@@ -80,12 +138,9 @@ fn ins(opc: u8, dst: u8, src: u8, off: i16, imm: i64) -> Insn {
     }
 }
 
-fn micro(v: SBPFVersion, loader: &Loader, op: u8, rng: &mut StdRng) -> bool {
-    let mut functions = FunctionRegistry::default();
-    let mut r2 = rng.gen();
-    let imm = rng.gen::<i32>() as i64;
+fn memory_ops(v: SBPFVersion) -> ([u8; 4], [u8; 4], [u8; 4]) {
     let moved = v.move_memory_instruction_classes();
-    let (loads, stores, store_regs) = if moved {
+    if moved {
         (
             [LD_1B_REG, LD_2B_REG, LD_4B_REG, LD_8B_REG],
             [ST_1B_IMM, ST_2B_IMM, ST_4B_IMM, ST_8B_IMM],
@@ -97,7 +152,14 @@ fn micro(v: SBPFVersion, loader: &Loader, op: u8, rng: &mut StdRng) -> bool {
             [ST_B_IMM, ST_H_IMM, ST_W_IMM, ST_DW_IMM],
             [ST_B_REG, ST_H_REG, ST_W_REG, ST_DW_REG],
         )
-    };
+    }
+}
+
+fn micro(v: SBPFVersion, loader: &Loader, op: u8, rng: &mut StdRng) -> bool {
+    let mut functions = FunctionRegistry::default();
+    let mut r2 = rng.gen();
+    let imm = rng.gen::<i32>() as i64;
+    let (loads, stores, store_regs) = memory_ops(v);
     let exit = ins(EXIT, 0, 0, 0, 0);
     let mut suffix = vec![exit.clone()];
     let first = match op {
@@ -233,8 +295,12 @@ fn main() {
                     &[0],
                 );
             }
-            _ => panic!("expected micro or macro"),
+            "memory" => memory::cases(v, &loader, &mut rng, extra),
+            _ => panic!("expected micro, macro or memory"),
         }
+    }
+    if mode != "micro" {
+        return;
     }
     for _ in 0..extra {
         let (v, op) = accepted[rng.gen_range(0..accepted.len())];
